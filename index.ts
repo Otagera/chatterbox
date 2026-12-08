@@ -193,10 +193,10 @@ export const init = (async () => {
 		app.post(["/view/login", "/view/otp", "/view/apps", "/api/users/login", "/api/users/otp"], signInLimiter);
 		app.get("/view/apps", signInLimiter);
 		// Sending and reading logs: per app, not per IP.
-		app.use("/api/logs", appLimiter);
+		app.use(["/api/logs", "/api/sourcemaps"], appLimiter);
 		// Browser events have their own per-visitor and per-key limits.
 		app.use("/api", (req, res, next) =>
-			req.path.startsWith("/logs") || req.path.startsWith("/browser/")
+			req.path.startsWith("/logs") || req.path.startsWith("/sourcemaps") || req.path.startsWith("/browser/")
 				? next()
 				: defaultLimiter(req, res, next)
 		);

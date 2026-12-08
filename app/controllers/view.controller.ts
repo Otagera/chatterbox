@@ -21,6 +21,7 @@ import {
 	LogRollup,
 } from "../entities";
 import { setIssueStatus } from "../issues/issue.service";
+import { listSourceMaps } from "../sourcemaps/store";
 import { createBrowserKey, decryptObj, hashLogintoken, maskKey } from "../utils/security.util";
 import config from "../config/config";
 import { normalizeOrigin } from "./browser.controller";
@@ -1037,9 +1038,21 @@ const renderIssueDrawer = (issue: Issue, latest: Log | null, recent: Log[]): str
 			: action(IssueStatus.UNRESOLVED, "Reopen");
 
 	const err = latest?.error;
+	const fromBrowser = (latest?.context as { source?: string } | undefined)?.source === "browser";
+	// Browser stacks: say whether a source map un-minified them, or how to get one.
+	const mapNote = !err?.stack || !fromBrowser
+		? ""
+		: err.minifiedStack
+			? `${err.sourceLine ? `<div class="cb-dlbl" style="margin-top:10px">Line that threw</div><pre class="cb-code">${esc(err.sourceLine.trim())}</pre>` : ""}
+			   <details style="margin-top:8px"><summary class="cb-note">Un-minified with source maps. Show the minified stack</summary><pre class="cb-code">${esc(err.minifiedStack)}</pre></details>`
+			: `<p class="cb-note" style="margin:6px 0 0">${
+					latest?.release
+						? `No source map matched release <code>${esc(latest.release)}</code>, so this stack is as the browser sent it.`
+						: "This event has no release, so source maps can't be applied."
+			  } See Browser setup.</p>`;
 	const stackHtml = latest
 		? err?.stack || err?.message
-			? `<pre class="cb-code">${esc(err.stack || err.message)}</pre>`
+			? `<pre class="cb-code">${esc(err.stack || err.message)}</pre>${mapNote}`
 			: `<p class="cb-note" style="margin:0">The latest event has no error object, only the log key <code>${esc(
 					latest.key
 			  )}</code>. Send <code>error: { type, message, stack }</code> to get a stack here.</p>`
@@ -1106,7 +1119,17 @@ router.post("/view/issues/:id/status", authMiddleware, async (req: Request, res:
 /** Where pages should load the script from and send events to. */
 const publicBase = (req: Request) => config.publicUrl || `${req.protocol}://${req.get("host")}`;
 
-const renderBrowserPanel = (appKey: AppKey, base: string, note = ""): string => {
+type MapRelease = { release: string; files: string[]; uploadedAt: Date };
+const renderBrowserPanel = (appKey: AppKey, base: string, note = "", maps: MapRelease[] = []): string => {
+	const mapsHtml = maps.length
+		? `<div class="cb-dlbl" style="margin-top:10px">Uploaded</div><ul class="cb-events">${maps
+				.slice(0, 5)
+				.map(
+					(m) =>
+						`<li><span><code>${esc(m.release)}</code> · ${m.files.length} file${m.files.length === 1 ? "" : "s"}</span><span class="cb-tag">${esc(relTime(m.uploadedAt))}</span></li>`
+				)
+				.join("")}</ul>`
+		: `<p class="cb-note" style="margin:6px 0 0">No maps uploaded yet.</p>`;
 	const origins = appKey.allowedOrigins || [];
 	const head = `<div class="cb-dh"><div class="kk">Browser errors</div><div class="tt">Catch errors from your web pages with a public, write-only key.</div></div>`;
 	const noteHtml = note ? `<div class="cb-dsec"><p class="cb-ok-note" style="margin:0">${esc(note)}</p></div>` : "";
@@ -1137,6 +1160,14 @@ const renderBrowserPanel = (appKey: AppKey, base: string, note = ""): string => 
 		<pre class="cb-code">${esc(snippet)}</pre>
 		<p class="cb-note" style="margin:6px 0 0">Uncaught errors and unhandled promise rejections are sent automatically. Report caught ones with <code>Chatterbox.captureError(err)</code>. They show up here under Issues.</p>
 	</div>
+	<div class="cb-dsec"><div class="cb-dlbl">3. Optional: upload source maps for readable stacks</div>
+		<p class="cb-note" style="margin:0 0 6px">Build with source maps (Vite: <code>build.sourcemap: "hidden"</code>), then after each build, with your server's API secret:</p>
+		<pre class="cb-code">${esc(`curl -sO ${base}/sdk/upload-sourcemaps.mjs
+CHATTERBOX_APP_NAME="${appKey.appName}" CHATTERBOX_API_SECRET=chbxsk_… \\
+  node upload-sourcemaps.mjs --url ${base} --release YOUR_APP_VERSION --delete dist`)}</pre>
+		<p class="cb-note" style="margin:6px 0 0">Use the same release as <code>data-release</code>. <code>--delete</code> removes the maps from <code>dist</code> once uploaded, so they aren't published with your site. Errors that arrive before their maps stay minified.</p>
+		${mapsHtml}
+	</div>
 	<div class="cb-dsec"><div class="cb-dlbl">Key</div>
 		<div class="cb-keybox"><code>${esc(appKey.browserKey)}</code></div>
 		<p class="cb-note" style="margin:6px 0 8px">Replacing it stops the old key at once, so update your pages first.</p>
@@ -1150,7 +1181,7 @@ const currentAppKey = (req: Request) =>
 /** @route GET /view/browser @description Browser capture setup, in the drawer. */
 router.get("/view/browser", authMiddleware, async (req: Request, res: Response) => {
 	const appKey = await currentAppKey(req);
-	return res.send(renderBrowserPanel(appKey, publicBase(req)));
+	return res.send(renderBrowserPanel(appKey, publicBase(req), "", await listSourceMaps(appKey.appName)));
 });
 
 /** @route POST /view/browser/key @description Creates or replaces the browser key. */
@@ -1161,7 +1192,12 @@ router.post("/view/browser/key", authMiddleware, async (req: Request, res: Respo
 	await services.em.flush();
 	logger.warn({ appName: appKey.appName, replaced }, "UI-BROWSER-KEY-ISSUED");
 	return res.send(
-		renderBrowserPanel(appKey, publicBase(req), replaced ? "New key issued. The old one no longer works." : "")
+		renderBrowserPanel(
+			appKey,
+			publicBase(req),
+			replaced ? "New key issued. The old one no longer works." : "",
+			await listSourceMaps(appKey.appName)
+		)
 	);
 });
 
@@ -1186,7 +1222,7 @@ router.post("/view/browser/origins", authMiddleware, async (req: Request, res: R
 	appKey.allowedOrigins = [...new Set(lines.map((l) => normalizeOrigin(l)!))].slice(0, 20);
 	await services.em.flush();
 	logger.info({ appName: appKey.appName, origins: appKey.allowedOrigins }, "UI-BROWSER-ORIGINS-SET");
-	return res.send(renderBrowserPanel(appKey, publicBase(req), "Sites saved."));
+	return res.send(renderBrowserPanel(appKey, publicBase(req), "Sites saved.", await listSourceMaps(appKey.appName)));
 });
 
 /**

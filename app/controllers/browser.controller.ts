@@ -27,6 +27,7 @@ import { AppKey, AppKeyStatus } from "../entities";
 import logger from "../utils/logger.util";
 import { browserLimiter } from "../utils/rateLimiter.util";
 import { storeLogs } from "./api.controller";
+import { symbolicateStack } from "../sourcemaps/store";
 
 const router = Router();
 
@@ -102,7 +103,15 @@ export const toLog = (e: BrowserEvent, appName: string, userAgent?: string) => {
 			...(!hasError && e.message ? { message: e.message } : {}),
 			...(e.url ? { url: e.url } : {}),
 		},
-		error: hasError ? { type: e.type, message: e.message, stack: e.stack } : undefined,
+		error: hasError
+			? ({ type: e.type, message: e.message, stack: e.stack } as {
+					type?: string;
+					message?: string;
+					stack?: string;
+					minifiedStack?: string;
+					sourceLine?: string;
+			  })
+			: undefined,
 		release: e.release,
 		fingerprint: e.fingerprint,
 		request: undefined,
@@ -167,7 +176,26 @@ router.post(
 			const { events } = browserBatch.parse(body);
 			const appName = req.appKey!.appName;
 			const ua = req.get("User-Agent");
-			await storeLogs(appName, events.map((e) => toLog(e, appName, ua)) as never);
+			const logs = await Promise.all(
+				events.map(async (e) => {
+					const log = toLog(e, appName, ua);
+					// Un-minify BEFORE grouping, so issues group by your real
+					// function names. Needs a map uploaded for this release.
+					if (log.error?.stack && e.release) {
+						try {
+							const s = await symbolicateStack(appName, e.release, log.error.stack);
+							if (s.mapped) {
+								Object.assign(log.error, { minifiedStack: log.error.stack, stack: s.stack, sourceLine: s.sourceLine });
+							}
+						} catch (error) {
+							// A bad map must never cost us the event.
+							logger.warn({ appName, release: e.release, reason: (error as Error).message }, "SOURCEMAP-APPLY-FAILED");
+						}
+					}
+					return log;
+				})
+			);
+			await storeLogs(appName, logs as never);
 			return res.status(204).end();
 		} catch (error) {
 			if (error instanceof SyntaxError) return reject(res, 400, "Body must be JSON.");

@@ -108,6 +108,14 @@ const isInApp = (file: string) =>
 	file !== "<anonymous>" &&
 	file !== "native";
 
+/** One stack line's raw parts (file not cleaned), or null if it isn't a frame. */
+export const matchFrame = (line: string) => {
+	const m = V8_FRAME.exec(line) || GECKO_FRAME.exec(line);
+	if (!m) return null;
+	const [, fn = "", file, ln, col] = m;
+	return { fn: fn.replace(/^async /, "").trim(), file, line: Number(ln), col: Number(col) };
+};
+
 /** Parses a JavaScript stack trace into frames, top (most recent) first. */
 export const parseStack = (stack?: string): StackFrame[] => {
 	if (!stack) return [];

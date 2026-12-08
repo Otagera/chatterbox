@@ -187,7 +187,26 @@ Chatterbox.init({ key: "chbxpk_...", release: "1.4.2", beforeSend: (event) => ev
 -   Each page load sends at most 30 events, and at most 3 copies of the same error, so a crash loop doesn't flood you. The server also limits each visitor (60 per 15 minutes) and each key (5000 per 15 minutes).
 -   The page URL's query string and hash go into encrypted `data`; only the path is stored in plain `context`.
 -   Errors from scripts on other origins arrive as a bare "Script error." and are skipped. Serve your own scripts from your site, or with `crossorigin` and CORS headers, to get details.
--   Minified bundles rename functions on every build, so for minified code grouping uses file names plus the normalized message rather than function names. Without source maps (not supported yet), stack traces stay minified.
+-   Without source maps, minified stacks stay minified. Functions are renamed on every build, so grouping uses file names plus the normalized message instead of function names.
+
+#### Source maps
+
+Upload your build's source maps and browser stack traces show your original files, lines and function names, plus the line that threw. They are applied as each error arrives, before grouping, so issues group by your real code.
+
+1.  Build with source maps but without the `//# sourceMappingURL` comment. In Vite that's `build: { sourcemap: "hidden" }`; in webpack, `devtool: "hidden-source-map"`.
+2.  After each build, upload them for the release your pages send as `data-release`:
+    ```sh
+    curl -sO https://chatterbox.otagera.xyz/sdk/upload-sourcemaps.mjs
+    CHATTERBOX_APP_NAME=my-site CHATTERBOX_API_SECRET=chbxsk_... \
+      node upload-sourcemaps.mjs --url https://chatterbox.otagera.xyz --release "$(git rev-parse --short HEAD)" --delete dist
+    ```
+    Each `x.js.map` is uploaded as the map for `x.js`, named by its path inside `dist`. `--delete` removes the maps from `dist` once they're uploaded, so your original source isn't published with the site.
+
+Things to know:
+-   Maps are matched by release and file. An error from a release with no maps, or from before its maps were uploaded, stays minified, and becomes a different issue from the readable version of the same bug. Upload maps before deploying.
+-   Maps are stored compressed and never served back. The 10 most recently uploaded releases per app are kept.
+-   Function names come from the calling frame: the code at the call site names the function it called. The bottom frame of a stack has no caller, so it shows as `<anonymous>`.
+-   The decoder is in `app/sourcemaps/sourcemap.ts`, written to be read. Indexed maps (with `sections`) aren't supported.
 
 ### Monitoring Background Jobs (Admin UI)
 -   Navigate to `/worker/admin` to access the Bull Board dashboard and monitor background queues (e.g., email sending).
@@ -236,6 +255,8 @@ The API allows for programmatic interaction with Chatterbox.
     -   **Query**: `status` (`unresolved` (default), `resolved`, `ignored` or `all`), `limit` (1–100, default 25).
     -   **Success Response (`200 OK`)**: `{ "success": true, "count": 1, "issues": [ { "id": "...", "title": "TypeError: ...", "culprit": "loadUser (src/users.ts)", "level": "error", "status": "unresolved", "count": 42, "firstSeen": "...", "lastSeen": "...", "firstRelease": "...", "lastRelease": "...", "regressions": 0, "fingerprint": "..." } ] }`
     -   Pass an issue's `fingerprint` to `GET /api/logs` to read its events.
+-   **`POST /api/sourcemaps?release=…&file=…`**: upload one bundle's source map (API secret). Body: the map, as `application/octet-stream`, up to 60 MB. `file` is the bundle's path as served, e.g. `assets/index-3f9a1c2b.js`. Re-uploading replaces it. `201` on success; `400` with the reason if the map can't be read.
+-   **`GET /api/sourcemaps`**: releases with uploaded maps, newest first.
 -   **`POST /api/browser/:browserKey/events`**: what the browser script sends to. Needs an allowed `Origin`; takes `text/plain` or JSON. Body: `{ "events": [ { "level": "error", "type": "TypeError", "message": "...", "stack": "...", "url": "...", "release": "...", "data": {}, "fingerprint": [] } ] }`, at most 20 events. Answers `204`.
 
 #### User & Application Management

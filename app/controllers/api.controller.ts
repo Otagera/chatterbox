@@ -1,4 +1,5 @@
 import { NextFunction, Request, Response } from "express";
+import express from "express";
 import Router from "express-promise-router";
 import { ZodError, z } from "zod";
 
@@ -12,6 +13,7 @@ import { decryptObj, encrypt, encryptObj } from "../utils/security.util";
 import { validateSpec } from "../utils/validate.util";
 import { Grouping, groupingFor } from "../issues/fingerprint";
 import { recordIssues } from "../issues/issue.service";
+import { bundlePath, listSourceMaps, saveSourceMap } from "../sourcemaps/store";
 import {
 	OTPService,
 	createApplication,
@@ -400,6 +402,50 @@ router.get("/issues", apiAuthMiddleware, async (req: Request, res: Response) => 
 	} catch (error) {
 		return sendError(res, error, "Could not read issues.");
 	}
+});
+
+/**
+ * @route POST /sourcemaps?release=…&file=…
+ * @description Uploads the source map for one bundle file of one release,
+ * so browser errors from it show your original code. Body: the map itself,
+ * sent as application/octet-stream (up to 60 MB). `file` is the bundle's
+ * path as served, e.g. assets/index-3f9a1c2b.js (a trailing .map is
+ * dropped). Uploading the same release and file again replaces it. Maps of
+ * all but the 10 most recent releases are deleted.
+ */
+router.post(
+	"/sourcemaps",
+	apiAuthMiddleware,
+	express.raw({ type: () => true, limit: "60mb" }),
+	async (req: Request, res: Response) => {
+		try {
+			const { release, file } = z
+				.object({ release: z.string().min(1).max(100), file: z.string().min(1).max(500) })
+				.parse(req.query);
+			const path = bundlePath(file).replace(/\.map$/, "");
+			if (!path) throw new HTTPError({ statusCode: HTTP_STATUS_CODES.BAD_REQUEST, message: "file must be a bundle path." });
+			// Small JSON bodies were already parsed by the app-wide JSON parser.
+			const json = Buffer.isBuffer(req.body) ? req.body.toString("utf8") : JSON.stringify(req.body);
+			try {
+				await saveSourceMap(req.appKey!.appName, release, path, json);
+			} catch (error) {
+				throw new HTTPError({
+					statusCode: HTTP_STATUS_CODES.BAD_REQUEST,
+					message: `Not a usable source map: ${(error as Error).message}`,
+				});
+			}
+			logger.info({ appName: req.appKey!.appName, release, file: path, bytes: json.length }, "SOURCEMAP-UPLOADED");
+			return res.status(HTTP_STATUS_CODES.CREATED).json({ success: true, release, file: path, size: json.length });
+		} catch (error) {
+			return sendError(res, error, "Could not store the source map.");
+		}
+	}
+);
+
+/** @route GET /sourcemaps @description Releases with uploaded maps, newest first. */
+router.get("/sourcemaps", apiAuthMiddleware, async (req: Request, res: Response) => {
+	const releases = await listSourceMaps(req.appKey!.appName);
+	return res.status(HTTP_STATUS_CODES.OK).json({ success: true, releases });
 });
 
 /* ============================================================
