@@ -11,7 +11,14 @@ import {
 	apiAuthMiddleware,
 	verifyService,
 } from "../middlewares/auth.middleware";
-import { encrypt, encryptObj, hashLogintoken } from "../utils/security.util";
+import {
+	createSecretKey,
+	decryptObj,
+	encrypt,
+	encryptObj,
+	hashKeys,
+	hashLogintoken,
+} from "../utils/security.util";
 import { validateSpec } from "../utils/validate.util";
 import {
 	OTPService,
@@ -217,6 +224,110 @@ router.post(
 );
 
 /**
+ * @route GET /logs
+ * @description Reads this app's logs back, newest first, with `data`
+ * decrypted. Same auth as ingestion (Bearer secret + appName header), so a
+ * service can check its own wiring from a terminal.
+ *
+ * Query: `since` (ISO date, epoch ms, or a duration such as 15m / 2h / 7d;
+ * default 1h), `level`, `key` (exact), `traceId`, `limit` (1-200, default 50),
+ * `cursor` (the previous page's `nextCursor`).
+ */
+const DURATION_RE = /^(\d+)(m|h|d)$/;
+const DURATION_MS: Record<string, number> = { m: 60_000, h: 3_600_000, d: 86_400_000 };
+const parseSince = (since?: string): Date => {
+	if (!since) return new Date(Date.now() - DURATION_MS.h);
+	const rel = DURATION_RE.exec(since);
+	if (rel) return new Date(Date.now() - Number(rel[1]) * DURATION_MS[rel[2]]);
+	const asDate = /^\d+$/.test(since) ? new Date(Number(since)) : new Date(since);
+	if (Number.isNaN(asDate.getTime())) {
+		throw new HTTPError({
+			statusCode: HTTP_STATUS_CODES.BAD_REQUEST,
+			message: "since must be an ISO date, epoch milliseconds, or a duration like 15m, 2h, 7d.",
+		});
+	}
+	return asDate;
+};
+
+router.get("/logs", apiAuthMiddleware, async (req: Request, res: Response) => {
+	try {
+		const spec = z.object({
+			since: z.string().optional(),
+			level: z.string().optional(),
+			key: z.string().optional(),
+			traceId: z.string().optional(),
+			limit: z.coerce.number().int().min(1).max(200).default(50),
+			cursor: z.string().optional(),
+		});
+		type specType = z.infer<typeof spec>;
+		const query = validateSpec<specType>(spec, req.query);
+		const appName = req.appKey!.appName;
+
+		const where: Record<string, any> = {
+			appName,
+			createdAt: { $gte: parseSince(query.since) },
+		};
+		if (query.level) where.level = query.level;
+		if (query.key) where.key = query.key;
+		if (query.traceId) where.traceId = query.traceId;
+
+		const page = await services.logs.findByCursor(where, {
+			first: query.limit,
+			after: query.cursor,
+			orderBy: { createdAt: "desc" },
+		});
+
+		const logs = page.items.map((log) => {
+			let data: unknown = log.data;
+			if (typeof data === "string") {
+				try {
+					data = decryptObj(data, appName);
+				} catch {
+					data = { decryption_error: "Could not decrypt data." };
+				}
+			}
+			return {
+				id: log.id,
+				time: log.time,
+				createdAt: log.createdAt,
+				level: log.level,
+				key: log.key,
+				name: log.name,
+				data,
+				context: log.context,
+				traceId: log.traceId,
+				request: log.request,
+				response: log.response,
+				timeTaken: log.timeTaken,
+				error: log.error,
+			};
+		});
+
+		return res.status(HTTP_STATUS_CODES.OK).json({
+			success: true,
+			count: logs.length,
+			logs,
+			nextCursor: page.hasNextPage ? page.endCursor : null,
+		});
+	} catch (error) {
+		if (error instanceof HTTPError) {
+			return res
+				.status(error.statusCode)
+				.json({ success: false, message: error.message });
+		}
+		if (error instanceof ZodError) {
+			return res
+				.status(HTTP_STATUS_CODES.BAD_REQUEST)
+				.json({ success: false, message: JSON.parse(error.message) });
+		}
+		logger.error({ appName: req.appKey?.appName, error }, "LOG-READ-FAILED");
+		return res
+			.status(HTTP_STATUS_CODES.SERVER_ERROR)
+			.json({ success: false, message: "Could not read logs." });
+	}
+});
+
+/**
  * @route POST /users/login
  * @description Initiates user login process by sending an OTP.
  * Returns a login token and a list of existing applications for the user.
@@ -380,34 +491,27 @@ router.post("/users/otp", async (req: Request, res: Response) => {
 
 /**
  * @route POST /apps/authorize
- * @description Authorizes an application and returns an API secret.
- * Typically used for the initial setup or re-authorization of an application.
+ * @description Rotates the calling app's API secret and returns the new one.
+ * Authenticated with the current secret; the old one stops working at once.
+ * (A lost or revoked secret is replaced from the dashboard's "New key".)
  */
-router.post("/apps/authorize", async (req: Request, res: Response) => {
-	try {
-		const spec = z
-			.object({
-				email: z.string().email(),
-				appName: z.string(),
-				expires: z.coerce.number().int().min(1).default(31536000), // seconds (default: 1 year)
-			})
-			.required();
-		type specType = z.infer<typeof spec>;
-		const body = validateSpec<specType>(spec, req.body);
-		const { appName, apiSecret } = await apiAuthorizeService(body);
+router.post(
+	"/apps/authorize",
+	apiAuthMiddleware,
+	async (req: Request, res: Response) => {
+		const appKey = req.appKey!;
+		const apiSecret = createSecretKey(appKey.appName);
+		appKey.apiSecret = hashKeys(apiSecret);
+		await services.em.flush();
 
+		logger.warn({ appName: appKey.appName }, "API-SECRET-ROTATED");
 		return res.status(HTTP_STATUS_CODES.CREATED).json({
 			success: true,
-			message: `Application: ${appName} has been successfully authorized`,
+			message: `Application: ${appKey.appName} has a new API secret`,
 			apiSecret,
 		});
-	} catch (error) {
-		return res.status(HTTP_STATUS_CODES.SERVER_ERROR).json({
-			success: false,
-			message: `Application has not been authorized successfully`,
-		});
 	}
-});
+);
 
 /**
  * @route POST /apps/verify
@@ -453,40 +557,23 @@ router.post("/apps/verify", async (req: Request, res: Response) => {
 
 /**
  * @route POST /apps/revoke
- * @description Revokes access for an application by disabling its AppKey.
+ * @description Revokes the calling app's own API secret (authenticated with
+ * that secret). Issue a new one from the dashboard's "New key".
  */
-router.post("/apps/revoke", async (req: Request, res: Response) => {
-	try {
-		const spec = z
-			.object({
-				appName: z.string(),
-			})
-			.required();
-		type specType = z.infer<typeof spec>;
-		const { appName } = validateSpec<specType>(spec, req.body);
-
-		const appKey = await services.appKeys.findOne({ appName: appName });
-		if (!appKey) {
-			return res.status(HTTP_STATUS_CODES.NOTFOUND).json({
-				success: false,
-				message: `Application: ${appName} not found`,
-			});
-		}
+router.post(
+	"/apps/revoke",
+	apiAuthMiddleware,
+	async (req: Request, res: Response) => {
+		const appKey = req.appKey!;
 		appKey.status = AppKeyStatus.DISABLED;
 		await services.em.flush();
 
-		// Bug: Should likely return a success message here if revocation is successful
-		logger.warn({ appName }, "API-APP-REVOCATION-SUCCESS");
+		logger.warn({ appName: appKey.appName }, "API-APP-REVOCATION-SUCCESS");
 		return res.status(HTTP_STATUS_CODES.OK).json({
 			success: true,
-			message: `Application: ${appName} has been revoked`,
-		});
-	} catch (error) {
-		return res.status(HTTP_STATUS_CODES.SERVICE_UNAVAILABLE).json({
-			success: false,
-			message: "API secret revocation not successfully",
+			message: `Application: ${appKey.appName} has been revoked`,
 		});
 	}
-});
+);
 
 export const APIController = router;

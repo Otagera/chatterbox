@@ -126,16 +126,23 @@ export const init = (async () => {
 			// fixation and needless session-store writes for anonymous visitors.
 			resave: false,
 			saveUninitialized: false,
+			// Sliding expiry: each visit pushes the cookie out again, so a session
+			// you use ends only after SESSION_TTL_DAYS without a visit.
+			rolling: true,
 			// Only send over HTTPS in prod, Prevents client-side JS from reading the
-			// cookie, SameSite=lax mitigates CSRF on state-changing requests, 24 hours.
+			// cookie, SameSite=lax mitigates CSRF on state-changing requests.
 			cookie: {
 				secure: process.env.NODE_ENV === "production",
 				httpOnly: true,
 				sameSite: "lax",
-				maxAge: 24 * 60 * 60 * 1000,
+				maxAge: config.sessionTtlDays * 24 * 60 * 60 * 1000,
 			},
 			store: MongoStore.create({
 				mongoUrl: `${config.dbURL}/${config.dbName}`,
+				ttl: config.sessionTtlDays * 24 * 60 * 60,
+				// With rolling cookies, only rewrite an unchanged session once a
+				// day instead of on every request.
+				touchAfter: 24 * 60 * 60,
 			}),
 		})
 	);

@@ -10,14 +10,14 @@ block content
       .cb-brand(style="font-size:16px")
         span.cb-logo ◆
         span Chatterbox
-      a.cb-appsel(href="/")= appName
+      a.cb-appsel(href="/login" title="Switch app")= appName
         span.car ▾
       .cb-spacer
       .cb-seg
         each r in ranges
           a(href=`/analytics?range=${r}` class=(range === r ? "on" : ""))= r
       a.cb-btn.cb-btn--ghost(href="/") Logs
-      a.cb-btn.cb-btn--ghost(href="/view/authorize" hx-get="/view/authorize" hx-target="this" hx-swap="outerHTML") New key
+      button.cb-btn.cb-btn--ghost(type="button" hx-post="/view/authorize" hx-target="this" hx-swap="outerHTML" hx-confirm="Replace the API secret? Apps using the current one stop logging until you update them.") New key
       button.cb-btn.cb-btn--danger(hx-post="/view/logout") Logout
 
     .cb-page-title

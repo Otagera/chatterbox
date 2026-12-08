@@ -242,6 +242,9 @@
   .resize {
     resize: both;
   }
+  .rounded {
+    border-radius: 0.25rem;
+  }
   .rounded-md {
     border-radius: var(--radius-md);
   }
@@ -266,6 +269,10 @@
   }
   .lowercase {
     text-transform: lowercase;
+  }
+  .shadow {
+    --tw-shadow: 0 1px 3px 0 var(--tw-shadow-color, rgb(0 0 0 / 0.1)), 0 1px 2px -1px var(--tw-shadow-color, rgb(0 0 0 / 0.1));
+    box-shadow: var(--tw-inset-shadow), var(--tw-inset-ring-shadow), var(--tw-ring-offset-shadow), var(--tw-ring-shadow), var(--tw-shadow);
   }
   .shadow-lg {
     --tw-shadow: 0 10px 15px -3px var(--tw-shadow-color, rgb(0 0 0 / 0.1)), 0 4px 6px -4px var(--tw-shadow-color, rgb(0 0 0 / 0.1));
@@ -671,8 +678,17 @@
   color: var(--cb-muted);
   margin-top: 2px;
 }
-.cb-tile.err .v {
-  color: var(--cb-error);
+.cb-tile {
+  --tone: var(--cb-faint);
+}
+.cb-tile.tone-warn {
+  --tone: var(--cb-warn);
+}
+.cb-tile.tone-err {
+  --tone: var(--cb-error);
+}
+.cb-tile.tone-warn .v, .cb-tile.tone-err .v {
+  color: var(--tone);
 }
 .cb-tile.levels {
   grid-column: span 2;

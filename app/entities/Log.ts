@@ -36,6 +36,11 @@ export class Log extends BaseEntity {
 	@Property({ nullable: true })
 	response?: Record<string, any> | string;
 
+	// { type, message, stack } from the sender. Accepted by the API all along
+	// but only stored since this field existed.
+	@Property({ nullable: true })
+	error?: { type?: string; message?: string; stack?: string };
+
 	// Milliseconds. Older rows may hold a string like "42ms".
 	@Property({ nullable: true })
 	timeTaken?: number | string;

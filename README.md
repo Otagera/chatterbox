@@ -192,6 +192,11 @@ The API allows for programmatic interaction with Chatterbox.
     -   **Success Response (`200 OK`)**: `{ "success": true, "message": "Logged succesfully" }`
 -   **`POST /api/logs/bulk`**: Submit multiple log entries.
     -   **Body Example**: `{ "logs": [ /* array of log objects */ ] }`
+-   **`GET /api/logs`**: Read your app's logs back, newest first, with `data` decrypted. Same headers as ingestion (`Authorization: Bearer chbxsk_...` and `appName`).
+    -   **Query**: `since` (ISO date, epoch ms, or `15m` / `2h` / `7d`; default `1h`), `level`, `key` (exact), `traceId`, `limit` (1–200, default 50), `cursor` (the previous page's `nextCursor`).
+    -   **Example**: `curl -H "Authorization: Bearer $SECRET" -H "appName: tools" "https://chatterbox.otagera.xyz/api/logs?since=15m&level=error"`
+    -   **Success Response (`200 OK`)**: `{ "success": true, "count": 1, "logs": [ { "level": "error", "key": "...", "data": { ... }, "error": { "message": "...", "stack": "..." } } ], "nextCursor": null }`
+    -   Anyone holding the secret can read the logs as well as write them, so keep it server-side.
 
 #### User & Application Management
 
@@ -235,21 +240,12 @@ The API allows for programmatic interaction with Chatterbox.
           "apiSecret": "newly_generated_api_secret"
         }
         ```
--   **`POST /api/apps/authorize`**: Authorizes an application and returns an API secret. This might be used for re-authorization or specific admin flows. Requires appropriate authentication.
-    -   **Body**: `{ "email": "user@example.com", "appName": "YourRegisteredAppName" }`
-    -   **Success Response (`201 CREATED`)**:
-        ```json
-        {
-          "success": true,
-          "message": "Application: YourRegisteredAppName has been successfully authorized",
-          "apiSecret": "api_secret_for_the_app"
-        }
-        ```
+-   **`POST /api/apps/authorize`**: Rotates the calling app's API secret. Authenticate with the current secret (same headers as ingestion); the old secret stops working at once. A lost or revoked secret is replaced from the dashboard's **New key** button instead.
+    -   **Success Response (`201 CREATED`)**: `{ "success": true, "message": "...", "apiSecret": "the_new_secret" }`
 -   **`POST /api/apps/verify`**: Verify the validity of an API secret.
     -   **Body**: `{ "appName": "YourRegisteredAppName", "apiSecret": "secret_to_verify" }`
     -   **Success Response (`200 OK`)**: `{ "success": true, "message": "API secret is valid" }`
--   **`POST /api/apps/revoke`**: Revoke (disable) an application's API key.
-    -   **Body**: `{ "appName": "YourRegisteredAppName" }` (Requires authentication to prove ownership/authority).
+-   **`POST /api/apps/revoke`**: Revoke (disable) the calling app's own API secret. Authenticate with that secret (same headers as ingestion). Issue a new one from the dashboard's **New key**.
     -   **Success Response (`200 OK`)**: `{ "success": true, "message": "Application: YourRegisteredAppName has been revoked" }`
 
 *(Note: API details depend on specific controller implementations and authentication strategies for management endpoints.)*

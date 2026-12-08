@@ -129,6 +129,20 @@ export const createApplication = async (params: Record<string, any>) => {
 		logger.warn({ email }, "APP-CREATION-USER-NOT-FOUND");
 		throw new NotFoundError({ message: `User: ${email} not found` });
 	}
+	// App names must be unique across ALL users, not just per user. Logs are
+	// stored and queried by appName alone (and their encryption key is derived
+	// from it), so a second account owning the same name would see the first
+	// one's logs. Compare case-insensitively so "Tools" can't shadow "tools"
+	// in anyone's head either.
+	const taken = await services.appKeys.findOne({
+		appName: new RegExp(`^${appName.replace(/[.]/g, "\\.")}$`, "i"),
+	});
+	if (taken) {
+		throw new HTTPError({
+			statusCode: HTTP_STATUS_CODES.CONFLICT,
+			message: `The name "${appName}" is already taken. Choose another.`,
+		});
+	}
 	const expiresinMiliSecs = Date.now() + expires * 1000;
 	const token = createToken(appName);
 	const apiSecret = createSecretKey(appName);
@@ -149,36 +163,6 @@ export const createApplication = async (params: Record<string, any>) => {
 	services.em.persist(appKey);
 	await services.em.flush();
 	return { appName, token, apiSecret, email };
-};
-
-export const authorizeService = async (params: Record<string, any>) => {
-	const spec = z
-		.object({
-			email: z.string().email(),
-			appName: z.string(),
-			expires: z.coerce.number().int().min(1).default(31536000), // seconds (default: 1 year)
-		})
-		.required();
-	type specType = z.infer<typeof spec>;
-	const { email, appName, expires } = validateSpec<specType>(spec, params);
-
-	const token = createToken(appName);
-	const hashedToken = hashKeys(token);
-	const user = await services.users.findOne({ email });
-
-	if (!user) {
-		throw new NotFoundError({ message: `User: ${email} not found` });
-	}
-	const existingAppKey = await services.appKeys.findOne({ appName, user });
-
-	if (existingAppKey) {
-		existingAppKey.token = hashedToken;
-	} else {
-		await createApplication({ email, appName, expires });
-	}
-	await services.em.flush();
-
-	return { appName, token, email };
 };
 
 export const apiAuthorizeService = async (

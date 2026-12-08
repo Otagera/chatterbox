@@ -6,7 +6,10 @@ import path from "path";
 import { ZodError, z } from "zod";
 
 import { services } from "../config/db";
-import { authMiddleware } from "../middlewares/auth.middleware";
+import {
+	authMiddleware,
+	sessionIsVerified,
+} from "../middlewares/auth.middleware";
 
 import { AlertMetric, AlertRule, AppKey, Log, LogRollup } from "../entities";
 import { decryptObj, hashLogintoken, maskKey } from "../utils/security.util";
@@ -15,7 +18,6 @@ import logger from "../utils/logger.util";
 import {
 	OTPService,
 	apiAuthorizeService,
-	authorizeService,
 	createApplication,
 	generateSaveAndSendOTP,
 	loginService,
@@ -143,11 +145,17 @@ const sparklineSVG = (values: number[]): string => {
 	const area = `${line} L${w - 1} ${h} L1 ${h} Z`;
 	const [ex, ey] = pts[pts.length - 1];
 	return `<svg class="cb-spark" width="${w}" height="${h}" viewBox="0 0 ${w} ${h}" fill="none" aria-hidden="true">
-		<path d="${area}" fill="color-mix(in oklab, var(--cb-error) 14%, transparent)"/>
-		<path d="${line}" stroke="var(--cb-error)" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round"/>
-		<circle cx="${ex.toFixed(1)}" cy="${ey.toFixed(1)}" r="2.6" fill="var(--cb-error)"/>
+		<path d="${area}" fill="color-mix(in oklab, var(--tone) 14%, transparent)"/>
+		<path d="${line}" stroke="var(--tone)" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round"/>
+		<circle cx="${ex.toFixed(1)}" cy="${ey.toFixed(1)}" r="2.6" fill="var(--tone)"/>
 	</svg>`;
 };
+
+// Error-rate percentage at or above which the tile turns red; anything above
+// zero but below it is amber, and zero stays neutral.
+const ERROR_RATE_ALARM_PCT = 5;
+const errorTone = (rate: number): "ok" | "warn" | "err" =>
+	rate <= 0 ? "ok" : rate < ERROR_RATE_ALARM_PCT ? "warn" : "err";
 
 const getOverview = async (appName: string, since: Date) => {
 	const { counts, total } = await getLevelCounts(appName, since);
@@ -163,7 +171,15 @@ const getOverview = async (appName: string, since: Date) => {
 	} catch {
 		/* sparkline is best-effort */
 	}
-	return { total, counts, errors, warnings: counts.warn || 0, errorRate, sparkData };
+	return {
+		total,
+		counts,
+		errors,
+		warnings: counts.warn || 0,
+		errorRate,
+		errorTone: errorTone(errorRate),
+		sparkData,
+	};
 };
 
 // Ordered segments for the level-distribution bar + legend.
@@ -272,6 +288,15 @@ const renderDrawer = (log: any, decrypted: any): string => {
 				dataStr
 		  )}</pre></div>`
 		: "";
+	const err = log.error;
+	const errHtml =
+		err && (err.message || err.stack)
+			? `<div class="cb-dsec"><div class="cb-dlbl">Error${
+					err.type ? ` · ${esc(err.type)}` : ""
+			  }</div><pre class="cb-code">${esc(
+					err.stack || err.message
+			  )}</pre></div>`
+			: "";
 	const ctxHtml = log.context
 		? `<div class="cb-dsec"><div class="cb-dlbl">Context</div><pre class="cb-code">${esc(
 				JSON.stringify(log.context, null, 2)
@@ -290,7 +315,7 @@ const renderDrawer = (log: any, decrypted: any): string => {
 		String(log.level).toUpperCase()
 	)}</span><div class="kk">${esc(log.key)}</div><div class="tt">${esc(whenStr)}</div></div>
 		<div class="cb-dsec"><div class="cb-dlbl">Overview</div><div class="cb-fields">${fieldsHtml}</div></div>
-		${traceHtml}${reqHtml}${dataHtml}${ctxHtml}`;
+		${traceHtml}${errHtml}${reqHtml}${dataHtml}${ctxHtml}`;
 };
 
 /**
@@ -831,7 +856,7 @@ export const aggregateErrorRate = async (
  */
 router.get("/", authMiddleware, async (req: Request, res: Response) => {
 	try {
-		const { appName, user, email } = req.session;
+		const { appName, email } = req.session;
 		const range = normalizeRange(req.query.range);
 		const since = sinceFor(range);
 
@@ -851,9 +876,7 @@ router.get("/", authMiddleware, async (req: Request, res: Response) => {
 		return res.render("index", {
 			title: `Chatterbox · ${appName}`,
 			appName,
-			user,
 			email,
-			maskKey: maskKey(user as string),
 			range,
 			ranges: Object.keys(RANGES),
 			overview,
@@ -875,7 +898,7 @@ router.get(
 	authMiddleware,
 	async (req: Request, res: Response) => {
 		try {
-			const { appName, user, email } = req.session;
+			const { appName, email } = req.session;
 			// Analytics honours the same range selector as the dashboard instead of
 			// being pinned to 7 days.
 			const range = normalizeRange(req.query.range);
@@ -916,9 +939,7 @@ router.get(
 				range,
 				ranges: Object.keys(RANGES),
 				appName,
-				user: user,
 				email,
-				maskKey: maskKey(user as string),
 			});
 		} catch (error: any) {
 			const message =
@@ -940,6 +961,17 @@ router.get(
  */
 router.get("/login", async (req: Request, res: Response) => {
 	try {
+		// Already proved this email: show its apps instead of asking again, so
+		// switching apps doesn't cost another OTP email.
+		if (req.session.email && (await sessionIsVerified(req.session))) {
+			const user = await services.users.findOne({ email: req.session.email });
+			if (user) {
+				const apps = await services.appKeys.find({ user });
+				return res.render("login", {
+					panelHtml: appsPanel(apps, "", user.email),
+				});
+			}
+		}
 		return res.render("login");
 	} catch (error: any) {
 		const message =
@@ -1173,7 +1205,12 @@ router.get(
 	async (req: Request, res: Response) => {
 		const id = req.params.id;
 		try {
-			const log = await services.logs.findOneOrFail(id);
+			// Scope by the session's app: an id alone would let one app's session
+			// read another app's request/response/error metadata.
+			const log = await services.logs.findOneOrFail({
+				id,
+				appName: req.appName as string,
+			});
 
 			const possibleEncryptedData = log.data;
 			let decryptedData: any = possibleEncryptedData;
@@ -1290,6 +1327,11 @@ const appsPanel = (
 router.post("/view/login", async (req: Request, res: Response) => {
 	try {
 		const { email, existingApps, loginToken } = await loginService(req.body);
+		if (req.session.verifiedEmail && req.session.verifiedEmail !== email) {
+			delete req.session.verifiedEmail;
+			delete req.session.appName;
+			delete req.session.user;
+		}
 		req.session.email = email;
 
 		logger.info({ email }, "UI-LOGIN-INITIATED");
@@ -1346,6 +1388,25 @@ router.post("/view/logout", async (req: Request, res: Response) => {
 		return res.status(500).send(renderError(message));
 	}
 });
+
+/**
+ * The user an apps-panel action acts for. A session that proved `email` with
+ * an OTP needs nothing else; otherwise the loginToken from POST /view/login
+ * must match. That token is handed to whoever types the email, so it only
+ * gates actions that end in an OTP email to the real owner.
+ */
+const panelUser = async (
+	req: Request,
+	email: string | undefined,
+	loginToken: string | undefined
+) => {
+	if (!email) return null;
+	if (req.session.email === email && (await sessionIsVerified(req.session))) {
+		return services.users.findOne({ email });
+	}
+	if (!loginToken) return null;
+	return services.users.findOne({ email, loginToken: hashLogintoken(loginToken) });
+};
 
 /**
  * Generates an HTML form for OTP verification for a specific app.
@@ -1449,12 +1510,21 @@ router.get("/view/apps", async (req: Request, res: Response) => {
 	try {
 		const spec = z.object({
 			appName: z.string().optional(),
-			loginToken: z.string(),
+			// Empty for verified sessions, which don't need one.
+			loginToken: z.string().default(""),
 			newEmail: z.string().email().optional(),
 		});
 		type specType = z.infer<typeof spec>;
 		const query = validateSpec<specType>(spec, req.query);
 		const { appName, newEmail, loginToken } = query;
+		if (appName && req.session.email && (await sessionIsVerified(req.session))) {
+			const user = await services.users.findOne({ email: req.session.email });
+			const app = user && (await services.appKeys.findOne({ appName, user }));
+			if (!app) throw new Error("Application not found.");
+			req.session.appName = appName;
+			res.setHeader("HX-Redirect", "/");
+			return res.send();
+		}
 		if (appName && loginToken) {
 			const userEmailFromSession = req.session.email;
 			const appsHTML = await getViewApps(
@@ -1463,11 +1533,8 @@ router.get("/view/apps", async (req: Request, res: Response) => {
 				userEmailFromSession
 			);
 			return res.send(appsHTML);
-		} else if (newEmail && loginToken) {
-			const user = await services.users.findOne({
-				email: newEmail as string,
-				loginToken: hashLogintoken(loginToken as string),
-			});
+		} else if (newEmail) {
+			const user = await panelUser(req, newEmail, loginToken);
 
 			if (!user)
 				throw new Error(
@@ -1501,11 +1568,7 @@ router.get("/view/apps", async (req: Request, res: Response) => {
  * Sends an error message as HTML if an error occurs.
  */
 router.post("/view/apps", async (req: Request, res: Response) => {
-	const querySpec = z
-		.object({
-			loginToken: z.string(),
-		})
-		.required();
+	const querySpec = z.object({ loginToken: z.string().default("") });
 	type querySpecType = z.infer<typeof querySpec>;
 	const query = validateSpec<querySpecType>(querySpec, req.query);
 
@@ -1520,15 +1583,18 @@ router.post("/view/apps", async (req: Request, res: Response) => {
 	const body = validateSpec<bodySpecType>(bodySpec, req.body);
 	const { loginToken } = query;
 	try {
-		if (!loginToken) throw new Error("Login token is required.");
+		const user = await panelUser(req, body.email, loginToken);
+		if (!user) throw new Error("Your sign-in has expired. Please log in again.");
 
-		const { appName, email } = await createApplication(body);
+		const { appName } = await createApplication(body);
 
-		const appsHTML = await getViewApps(
-			appName as string,
-			loginToken as string,
-			email || req.body.email
-		);
+		// A verified session opens the new app straight away.
+		if (req.session.email === user.email && (await sessionIsVerified(req.session))) {
+			req.session.appName = appName;
+			res.setHeader("HX-Redirect", "/");
+			return res.send();
+		}
+		const appsHTML = await getViewApps(appName, loginToken, user.email);
 		return res.send(appsHTML);
 	} catch (error: any) {
 		const message =
@@ -1563,7 +1629,7 @@ router.get(
 
 			const confirmationHTML = `
         <div class="cb-confirm">
-          <span class="cb-note">Delete ${esc(appName)}?</span>
+          <span class="cb-note">Delete ${esc(appName)} and all its logs?</span>
           <button
             type="button"
             class="cb-btn cb-btn--sm"
@@ -1639,28 +1705,23 @@ router.get("/view/apps/delete-cancel", async (req: Request, res: Response) => {
  * Sends an error message as HTML if an error occurs (e.g., invalid user, app not found).
  */
 router.delete("/view/apps", async (req: Request, res: Response) => {
-	const querySpec = z
-		.object({
-			appName: z.string(),
-			loginToken: z.string(),
-			email: z.string().email(),
-		})
-		.required();
+	const querySpec = z.object({
+		appName: z.string(),
+		loginToken: z.string().default(""),
+		email: z.string().email(),
+	});
 	type querySpecType = z.infer<typeof querySpec>;
 	const query = validateSpec<querySpecType>(querySpec, req.query);
 	const { appName, loginToken, email } = query;
 	try {
-		if (!appName || !loginToken || !email) {
-			throw new Error("Missing parameters for deleting an application.");
-		}
-
-		let user = await services.users.findOne({
-			email: email as string,
-			loginToken: hashLogintoken(loginToken as string),
-		});
+		// Deleting destroys data, so the loginToken (given to anyone who types
+		// the email) isn't enough: this session must have passed an OTP.
+		const verified =
+			req.session.email === email && (await sessionIsVerified(req.session));
+		const user = verified ? await services.users.findOne({ email }) : null;
 		if (!user) {
 			throw new Error(
-				"Invalid User or unauthorized to delete this application."
+				"Open one of your apps with its email code first, then delete from the app switcher."
 			);
 		}
 
@@ -1674,6 +1735,15 @@ router.delete("/view/apps", async (req: Request, res: Response) => {
 		}
 
 		await services.em.removeAndFlush(appKeyEntry);
+		// Data is keyed by appName alone, so it goes with the app: otherwise
+		// whoever creates an app with this name next would inherit it.
+		await Promise.all([
+			services.logs.nativeDelete({ appName }),
+			services.logRollups.nativeDelete({ appName }),
+			services.alertRules.nativeDelete({ appName }),
+		]);
+		if (req.session.appName === appName) delete req.session.appName;
+		logger.warn({ email, appName }, "UI-APP-DELETED");
 
 		const existingApps = await services.appKeys.find({ user });
 		return res.send(
@@ -1689,15 +1759,10 @@ router.delete("/view/apps", async (req: Request, res: Response) => {
 			error instanceof ZodError
 				? error.errors[0].message
 				: error?.message || "Failed to delete application.";
-		const existingApps =
-			req.session.email && loginToken
-				? await services.appKeys.find({
-						user: {
-							email: req.session.email,
-							loginToken: hashLogintoken(loginToken as string),
-						},
-				  })
-				: [];
+		const panelOwner = await panelUser(req, req.session.email, loginToken);
+		const existingApps = panelOwner
+			? await services.appKeys.find({ user: panelOwner })
+			: [];
 		return res
 			.status(400)
 			.send(
@@ -1724,19 +1789,23 @@ router.post("/view/otp", async (req: Request, res: Response) => {
 				"Session expired or email not found. Please login again."
 			);
 		}
+		const appName = z.string().min(1).parse(req.query.appName);
 		await OTPService({ otp: req.body.otp, email: userEmailFromSession });
 
-		const { appName, token } = await authorizeService({
-			email: req.session.email,
-			appName: req.query.appName as string,
-		});
+		const user = await services.users.findOne({ email: userEmailFromSession });
+		const app = user && (await services.appKeys.findOne({ appName, user }));
+		if (!app) throw new Error("Application not found.");
 
-		logger.info(
-			{ email: req.session.email, appName },
-			"UI-OTP-VERIFICATION-SUCCESS"
+		logger.info({ email: userEmailFromSession, appName }, "UI-OTP-VERIFICATION-SUCCESS");
+
+		// New session id on privilege change (prevents session fixation). The
+		// session then proves the email, not one app: switching apps and other
+		// devices' sessions are unaffected by this login.
+		await new Promise<void>((resolve, reject) =>
+			req.session.regenerate((err) => (err ? reject(err) : resolve()))
 		);
-
-		req.session.user = token;
+		req.session.email = userEmailFromSession;
+		req.session.verifiedEmail = userEmailFromSession;
 		req.session.appName = appName;
 
 		res.setHeader("HX-Redirect", "/");
@@ -1763,7 +1832,7 @@ router.post("/view/otp", async (req: Request, res: Response) => {
 });
 
 /**
- * @route GET /view/authorize
+ * @route POST /view/authorize
  * @description Retrieves and displays the masked API secret key for the current session's application.
  * This is typically used to show the user their key after successful authentication.
  * @param {Request} req - Express request object. Expects `req.session` to contain `email` and `appName`.
@@ -1771,7 +1840,9 @@ router.post("/view/otp", async (req: Request, res: Response) => {
  * @returns {void} Sends HTML displaying the masked API secret key and a copy icon.
  * Sends an error message as HTML if an error occurs.
  */
-router.get("/view/authorize", async (req: Request, res: Response) => {
+// POST, not GET: this replaces the live secret, and a GET can be fired by
+// link previews or prefetching.
+router.post("/view/authorize", authMiddleware, async (req: Request, res: Response) => {
 	try {
 		const { email, appName } = req.session;
 		if (!email || !appName) {
@@ -1783,7 +1854,6 @@ router.get("/view/authorize", async (req: Request, res: Response) => {
 			{ email, appName },
 			{ rotate: true }
 		);
-		req.session.user = apiSecret;
 		const apiKeyDisplayHTML = `
       <div id="apiKeyDisplaySection" style="max-width:340px">
         <p class="cb-note" style="margin:0 0 6px">API secret for <strong>${esc(
