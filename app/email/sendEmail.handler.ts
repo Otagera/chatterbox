@@ -1,7 +1,10 @@
 import { Resend } from "resend";
 import config from "../config/config";
 
-const resend = new Resend(config.resend.apiKey);
+// Created on first send, not at import: Resend throws without an API key,
+// and importing an email module shouldn't crash a worker in development.
+let resend: Resend | undefined;
+const client = () => (resend ??= new Resend(config.resend.apiKey));
 
 interface MailOptions {
 	to: string | string[];
@@ -14,7 +17,7 @@ interface MailOptions {
  * the *.service.ts files) and passed in as `html`.
  */
 const sendMail = async (mailOptions: MailOptions) => {
-	const { data, error } = await resend.emails.send({
+	const { data, error } = await client().emails.send({
 		from: config.resend.sender,
 		to: mailOptions.to,
 		subject: mailOptions.subject,
