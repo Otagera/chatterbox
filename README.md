@@ -160,6 +160,34 @@ Every `error` or `fatal` log is grouped into an **issue**: one row per distinct 
 -   **Send `fingerprint`** (a string or array, e.g. `["payments", "timeout"]`) to override grouping.
 -   **Emails**: a new issue, or a resolved one that comes back, emails the app's owner. Everything that turns up within a minute (`ISSUE_DIGEST_DELAY_MS`) goes into one email. Ignored issues never email. Set `PUBLIC_URL` to get a link to the Issues page in the email.
 -   Issues outlive the 30-day raw logs, so counts and "first seen" stay accurate.
+-   **Errors from before issue tracking** existed can be grouped once with `node dist/app/scripts/backfillIssues.js` (add an app name to limit it, or `--dry-run` to count). It sends no emails, leaves resolved issues resolved, and is safe to run again. Raw logs expire after 30 days, so that's as far back as it can go.
+
+### Browser Errors
+
+Your web pages can report their own errors. On the **Issues** page, open **Browser setup**:
+
+1.  **Create a browser key** (`chbxpk_…`). Unlike the API secret it's safe in a web page: it can only send error events, and nothing can be read with it.
+2.  **List the sites allowed to use it** (`https://myapp.com`, `http://localhost:5173`). Other sites' pages are refused, because browsers always send the page's real `Origin`.
+3.  **Add the script** early in `<head>`:
+    ```html
+    <script src="https://chatterbox.otagera.xyz/sdk/browser.js"
+      data-key="chbxpk_..." data-release="1.4.2"></script>
+    ```
+
+Uncaught errors and unhandled promise rejections are then sent automatically, and grouped into issues like server errors. In code:
+
+```js
+Chatterbox.captureError(err, { data: { orderId }, fingerprint: ["checkout"] });
+Chatterbox.captureMessage("Payment form gave up", { level: "warn" });
+Chatterbox.setRelease("1.4.3");
+// Or start it yourself instead of using data-key:
+Chatterbox.init({ key: "chbxpk_...", release: "1.4.2", beforeSend: (event) => event /* or null to drop */ });
+```
+
+-   Each page load sends at most 30 events, and at most 3 copies of the same error, so a crash loop doesn't flood you. The server also limits each visitor (60 per 15 minutes) and each key (5000 per 15 minutes).
+-   The page URL's query string and hash go into encrypted `data`; only the path is stored in plain `context`.
+-   Errors from scripts on other origins arrive as a bare "Script error." and are skipped. Serve your own scripts from your site, or with `crossorigin` and CORS headers, to get details.
+-   Minified bundles rename functions on every build, so for minified code grouping uses file names plus the normalized message rather than function names. Without source maps (not supported yet), stack traces stay minified.
 
 ### Monitoring Background Jobs (Admin UI)
 -   Navigate to `/worker/admin` to access the Bull Board dashboard and monitor background queues (e.g., email sending).
@@ -172,6 +200,7 @@ The API allows for programmatic interaction with Chatterbox.
 
 -   **Log endpoints** (`/api/logs`, `/api/logs/bulk`) and the `/api/apps/*` calls: `Authorization: Bearer <apiSecret>` plus an `appName` header.
 -   **Account endpoints** (`/api/users/*`): an emailed code exchanged for a one-hour `loginToken`, sent as `Authorization: Bearer <loginToken>`. See *Programmatic API Secret Retrieval* above.
+-   **Browser endpoint** (`/api/browser/:browserKey/events`): the public browser key in the URL, plus an `Origin` from the app's allowed sites. Write-only.
 -   **Rate limits**: sign-in steps allow 20 requests per 15 minutes per IP; log endpoints allow 3000 per 15 minutes per app.
 
 ### Key API Endpoints
@@ -198,11 +227,16 @@ The API allows for programmatic interaction with Chatterbox.
 -   **`POST /api/logs/bulk`**: Submit multiple log entries.
     -   **Body Example**: `{ "logs": [ /* array of log objects */ ] }`
 -   **`GET /api/logs`**: Read your app's logs back, newest first, with `data` decrypted. Same headers as ingestion (`Authorization: Bearer chbxsk_...` and `appName`).
-    -   **Query**: `since` (ISO date, epoch ms, or `15m` / `2h` / `7d`; default `1h`), `level`, `key` (exact), `traceId`, `limit` (1–200, default 50), `cursor` (the previous page's `nextCursor`).
+    -   **Query**: `since` (ISO date, epoch ms, or `15m` / `2h` / `7d`; default `1h`), `level`, `key` (exact), `traceId`, `fingerprint` (one issue's events), `limit` (1–200, default 50), `cursor` (the previous page's `nextCursor`).
     -   **Example**: `curl -H "Authorization: Bearer $SECRET" -H "appName: tools" "https://chatterbox.otagera.xyz/api/logs?since=15m&level=error"`
     -   **Success Response (`200 OK`)**: `{ "success": true, "count": 1, "logs": [ { "level": "error", "key": "...", "data": { ... }, "error": { "message": "...", "stack": "..." } } ], "nextCursor": null }`
     -   Each log also carries `release` and, for errors, `fingerprint` (the issue it was grouped into).
     -   Anyone holding the secret can read the logs as well as write them, so keep it server-side.
+-   **`GET /api/issues`**: your app's issues, most recently seen first. Same headers as `GET /api/logs`.
+    -   **Query**: `status` (`unresolved` (default), `resolved`, `ignored` or `all`), `limit` (1–100, default 25).
+    -   **Success Response (`200 OK`)**: `{ "success": true, "count": 1, "issues": [ { "id": "...", "title": "TypeError: ...", "culprit": "loadUser (src/users.ts)", "level": "error", "status": "unresolved", "count": 42, "firstSeen": "...", "lastSeen": "...", "firstRelease": "...", "lastRelease": "...", "regressions": 0, "fingerprint": "..." } ] }`
+    -   Pass an issue's `fingerprint` to `GET /api/logs` to read its events.
+-   **`POST /api/browser/:browserKey/events`**: what the browser script sends to. Needs an allowed `Origin`; takes `text/plain` or JSON. Body: `{ "events": [ { "level": "error", "type": "TypeError", "message": "...", "stack": "...", "url": "...", "release": "...", "data": {}, "fingerprint": [] } ] }`, at most 20 events. Answers `204`.
 
 #### User & Application Management
 

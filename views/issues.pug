@@ -12,6 +12,7 @@ block content
       .cb-spacer
       a.cb-btn.cb-btn--ghost(href="/") Logs
       a.cb-btn.cb-btn--ghost(href="/analytics") Analytics
+      button.cb-btn.cb-btn--ghost(type="button" hx-get="/view/browser" hx-target="#cb-drawer" hx-swap="innerHTML") Browser setup
       button.cb-btn.cb-btn--danger(hx-post="/view/logout") Logout
 
     .cb-page-title
@@ -62,4 +63,8 @@ block content
             else
               | Nothing here.
       aside.cb-drawer.cb-card#cb-drawer
-        .cb-drawer-empty Select an issue to see its latest stack trace, recent events, and releases.
+        .cb-drawer-empty
+          | Select an issue to see its latest stack trace, recent events, and releases.
+          br
+          br
+          a(href="#" hx-get="/view/browser" hx-target="#cb-drawer" hx-swap="innerHTML") Catch errors from your web pages too →

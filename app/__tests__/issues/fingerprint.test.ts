@@ -34,6 +34,44 @@ describe("parseStack", () => {
 	});
 });
 
+describe("browser stacks", () => {
+	it("never counts browser-extension frames as your code", () => {
+		const [ext, mine] = parseStack(`TypeError: x
+    at inject (chrome-extension://abcdef/content.js:1:20)
+    at save (https://site.test/assets/app.js:10:5)`);
+		expect(ext).toMatchObject({ file: "content.js", inApp: false });
+		expect(mine.inApp).toBe(true);
+	});
+
+	it("groups minified errors across builds by file and message, not renamed functions", () => {
+		const build = (hash: string, fn: string, col: number) => ({
+			level: "error",
+			key: "BROWSER_ERROR",
+			error: {
+				type: "TypeError",
+				message: "Cannot read properties of null (reading 'id')",
+				stack: `TypeError: Cannot read properties of null (reading 'id')
+    at ${fn} (https://site.test/assets/index-${hash}.js:1:${col})`,
+			},
+		});
+		const a = groupingFor(build("3f9a1c2b", "Xe", 48211))!;
+		const b = groupingFor(build("77d0e4aa", "Qt", 50102))!;
+		expect(a.fingerprint).toBe(b.fingerprint);
+
+		const other = groupingFor({
+			...build("3f9a1c2b", "Xe", 48211),
+			error: { type: "TypeError", message: "x is not a function", stack: "TypeError\n    at Xe (https://site.test/assets/index-3f9a1c2b.js:1:48211)" },
+		})!;
+		expect(other.fingerprint).not.toBe(a.fingerprint);
+	});
+
+	it("still uses function names for readable code, anonymous frames included", () => {
+		const a = groupingFor(err("Error\n    at /app/src/a.js:3:1\n    at run (/app/src/b.js:9:2)", "one"))!;
+		const b = groupingFor(err("Error\n    at /app/src/a.js:4:1\n    at run (/app/src/b.js:9:2)", "two"))!;
+		expect(a.fingerprint).toBe(b.fingerprint);
+	});
+});
+
 describe("cleanPath", () => {
 	it("makes laptop and container paths agree", () => {
 		expect(cleanPath("/Users/me/proj/src/a.ts")).toBe("src/a.ts");

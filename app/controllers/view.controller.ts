@@ -21,7 +21,9 @@ import {
 	LogRollup,
 } from "../entities";
 import { setIssueStatus } from "../issues/issue.service";
-import { decryptObj, hashLogintoken, maskKey } from "../utils/security.util";
+import { createBrowserKey, decryptObj, hashLogintoken, maskKey } from "../utils/security.util";
+import config from "../config/config";
+import { normalizeOrigin } from "./browser.controller";
 import { escapeHtml as esc } from "../utils/html.util";
 import logger from "../utils/logger.util";
 import {
@@ -1095,6 +1097,96 @@ router.post("/view/issues/:id/status", authMiddleware, async (req: Request, res:
 	} catch (error: any) {
 		return res.status(400).send(renderError(error?.message || "Could not update the issue."));
 	}
+});
+
+/* ============================================================
+   Browser error capture setup (see browser.controller.ts)
+   ============================================================ */
+
+/** Where pages should load the script from and send events to. */
+const publicBase = (req: Request) => config.publicUrl || `${req.protocol}://${req.get("host")}`;
+
+const renderBrowserPanel = (appKey: AppKey, base: string, note = ""): string => {
+	const origins = appKey.allowedOrigins || [];
+	const head = `<div class="cb-dh"><div class="kk">Browser errors</div><div class="tt">Catch errors from your web pages with a public, write-only key.</div></div>`;
+	const noteHtml = note ? `<div class="cb-dsec"><p class="cb-ok-note" style="margin:0">${esc(note)}</p></div>` : "";
+
+	if (!appKey.browserKey) {
+		return `${head}${noteHtml}<div class="cb-dsec">
+			<p class="cb-note" style="margin:0 0 10px">Browser keys are safe to put in a web page: they can only send errors, only from the sites you list, and can't read anything back. Your API secret must never go in a page.</p>
+			<button type="button" class="cb-btn cb-btn--primary cb-btn--sm" hx-post="/view/browser/key" hx-target="#cb-drawer" hx-swap="innerHTML">Create browser key</button>
+		</div>`;
+	}
+
+	const snippet = `<script src="${base}/sdk/browser.js"
+  data-key="${appKey.browserKey}"
+  data-release="YOUR_APP_VERSION"></script>`;
+	const originsWarning = origins.length
+		? ""
+		: `<p class="cb-error-box" style="margin:0 0 8px">No sites allowed yet, so every event is refused. Add your site's origin below.</p>`;
+
+	return `${head}${noteHtml}
+	<div class="cb-dsec"><div class="cb-dlbl">1. Allowed sites</div>${originsWarning}
+		<form hx-post="/view/browser/origins" hx-target="#cb-drawer" hx-swap="innerHTML">
+			<textarea name="origins" rows="3" class="cb-input" style="width:100%;font-family:var(--cb-mono, monospace)" placeholder="https://myapp.com&#10;http://localhost:5173">${esc(origins.join("\n"))}</textarea>
+			<p class="cb-note" style="margin:4px 0 8px">One per line: scheme, host and port only, exactly as in the address bar.</p>
+			<button type="submit" class="cb-btn cb-btn--sm cb-btn--primary">Save sites</button>
+		</form>
+	</div>
+	<div class="cb-dsec"><div class="cb-dlbl">2. Add to every page, as early as possible in &lt;head&gt;</div>
+		<pre class="cb-code">${esc(snippet)}</pre>
+		<p class="cb-note" style="margin:6px 0 0">Uncaught errors and unhandled promise rejections are sent automatically. Report caught ones with <code>Chatterbox.captureError(err)</code>. They show up here under Issues.</p>
+	</div>
+	<div class="cb-dsec"><div class="cb-dlbl">Key</div>
+		<div class="cb-keybox"><code>${esc(appKey.browserKey)}</code></div>
+		<p class="cb-note" style="margin:6px 0 8px">Replacing it stops the old key at once, so update your pages first.</p>
+		<button type="button" class="cb-btn cb-btn--sm" hx-post="/view/browser/key" hx-target="#cb-drawer" hx-swap="innerHTML" hx-confirm="Replace the browser key? Pages using the current key stop reporting errors until you update them.">Replace key</button>
+	</div>`;
+};
+
+const currentAppKey = (req: Request) =>
+	services.appKeys.findOneOrFail({ appName: req.appName as string });
+
+/** @route GET /view/browser @description Browser capture setup, in the drawer. */
+router.get("/view/browser", authMiddleware, async (req: Request, res: Response) => {
+	const appKey = await currentAppKey(req);
+	return res.send(renderBrowserPanel(appKey, publicBase(req)));
+});
+
+/** @route POST /view/browser/key @description Creates or replaces the browser key. */
+router.post("/view/browser/key", authMiddleware, async (req: Request, res: Response) => {
+	const appKey = await currentAppKey(req);
+	const replaced = Boolean(appKey.browserKey);
+	appKey.browserKey = createBrowserKey();
+	await services.em.flush();
+	logger.warn({ appName: appKey.appName, replaced }, "UI-BROWSER-KEY-ISSUED");
+	return res.send(
+		renderBrowserPanel(appKey, publicBase(req), replaced ? "New key issued. The old one no longer works." : "")
+	);
+});
+
+/** @route POST /view/browser/origins @description Sets the sites allowed to use the browser key. */
+router.post("/view/browser/origins", authMiddleware, async (req: Request, res: Response) => {
+	const appKey = await currentAppKey(req);
+	const lines = String(req.body.origins || "")
+		.split(/[\s,]+/)
+		.map((l) => l.trim())
+		.filter(Boolean);
+	const bad = lines.filter((l) => !normalizeOrigin(l));
+	if (bad.length) {
+		return res.send(
+			renderBrowserPanel(appKey, publicBase(req)).replace(
+				'<div class="cb-dsec"><div class="cb-dlbl">1. Allowed sites</div>',
+				`<div class="cb-dsec"><div class="cb-dlbl">1. Allowed sites</div><p class="cb-error-box" style="margin:0 0 8px">Not a site origin: ${esc(
+					bad.join(", ")
+				)}. Use the form https://example.com.</p>`
+			)
+		);
+	}
+	appKey.allowedOrigins = [...new Set(lines.map((l) => normalizeOrigin(l)!))].slice(0, 20);
+	await services.em.flush();
+	logger.info({ appName: appKey.appName, origins: appKey.allowedOrigins }, "UI-BROWSER-ORIGINS-SET");
+	return res.send(renderBrowserPanel(appKey, publicBase(req), "Sites saved."));
 });
 
 /**

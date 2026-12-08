@@ -11,7 +11,7 @@ import { createBullBoard } from "@bull-board/api";
 import { BullMQAdapter } from "@bull-board/api/bullMQAdapter";
 import { ExpressAdapter } from "@bull-board/express";
 
-import { ViewController, APIController } from "./app/controllers";
+import { ViewController, APIController, BrowserController } from "./app/controllers";
 import { initORM, initORMOption } from "./app/config/db";
 import config from "./app/config/config";
 import QueueWorkersHandler from "./app/queue/queueWorkers.handler";
@@ -194,11 +194,15 @@ export const init = (async () => {
 		app.get("/view/apps", signInLimiter);
 		// Sending and reading logs: per app, not per IP.
 		app.use("/api/logs", appLimiter);
+		// Browser events have their own per-visitor and per-key limits.
 		app.use("/api", (req, res, next) =>
-			req.path.startsWith("/logs") ? next() : defaultLimiter(req, res, next)
+			req.path.startsWith("/logs") || req.path.startsWith("/browser/")
+				? next()
+				: defaultLimiter(req, res, next)
 		);
 	}
 	app.use("/", ViewController);
+	app.use("/api", BrowserController);
 	app.use("/api", APIController);
 
 	app.use((_req, res) => res.status(404).json({ message: "No route found" }));

@@ -44,6 +44,25 @@ export const appLimiter = limiter("rl:app:", {
 	message: { success: false, message: "Rate limit reached for this app. Batch logs with /api/logs/bulk." },
 });
 
+/**
+ * Browser error events (browser keys are public, so these limits are what
+ * stop a key being used to flood an app):
+ *  - per visitor: one crash loop in one tab can't flood the app;
+ *  - per key: a bug hitting every visitor at once is capped overall.
+ * The browser script also drops repeats before sending.
+ */
+const browserPerVisitor = limiter("rl:browser:visitor:", {
+	max: 60,
+	keyGenerator: (req: Request) => `${req.params.browserKey}:${req.ip}`,
+	message: { success: false, message: "Too many events from this browser." },
+});
+const browserPerKey = limiter("rl:browser:key:", {
+	max: 5000,
+	keyGenerator: (req: Request) => String(req.params.browserKey),
+	message: { success: false, message: "Too many browser events for this app." },
+});
+export const browserLimiter = [browserPerVisitor, browserPerKey];
+
 /** Everything else under /api, per IP. */
 export const defaultLimiter = limiter("rl:", { max: 100 });
 

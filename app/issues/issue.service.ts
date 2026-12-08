@@ -24,6 +24,16 @@ export type GroupedEvent = {
 	logId: string;
 	level: string;
 	release?: string;
+	/** When it happened. Defaults to now; the backfill passes the log's time. */
+	at?: Date;
+};
+
+export type RecordOptions = {
+	/**
+	 * Replaying old logs (scripts/backfillIssues.ts): send no emails, never
+	 * reopen anything, and don't let an old event pose as the latest one.
+	 */
+	backfill?: boolean;
 };
 
 /** How long to wait for more issues before sending one email about them all. */
@@ -43,19 +53,30 @@ const scheduleDigest = (appName: string) =>
 		}
 	);
 
-export const recordIssues = async (appName: string, events: GroupedEvent[]) => {
+type Collapsed = GroupedEvent & { n: number; first: Date; last: Date };
+
+export const recordIssues = async (
+	appName: string,
+	events: GroupedEvent[],
+	{ backfill = false }: RecordOptions = {}
+) => {
 	if (!events.length) return;
 
 	// Collapse the batch first: 50 copies of one error = one database write.
-	const byFingerprint = new Map<string, GroupedEvent & { n: number }>();
+	const byFingerprint = new Map<string, Collapsed>();
 	for (const e of events) {
+		const at = e.at ?? new Date();
 		const seen = byFingerprint.get(e.grouping.fingerprint);
+		const isLatest = !seen || at >= seen.last;
 		byFingerprint.set(e.grouping.fingerprint, {
-			...e,
-			// Later events win for "latest" fields; fatal outranks error.
-			level: seen?.level === "fatal" ? "fatal" : e.level,
-			release: e.release ?? seen?.release,
+			// The latest event supplies logId, title and release.
+			...(isLatest ? e : seen),
+			// Fatal outranks error.
+			level: seen?.level === "fatal" || e.level === "fatal" ? "fatal" : e.level,
+			release: (isLatest ? e.release : seen?.release) ?? seen?.release ?? e.release,
 			n: (seen?.n || 0) + 1,
+			first: seen && seen.first < at ? seen.first : at,
+			last: seen && seen.last > at ? seen.last : at,
 		});
 	}
 
@@ -65,6 +86,12 @@ export const recordIssues = async (appName: string, events: GroupedEvent[]) => {
 	for (const [fingerprint, e] of byFingerprint) {
 		const now = new Date();
 		const where = { appName, fingerprint };
+		// Fields describing "the latest event". Live events are the latest by
+		// definition; replayed old ones only count if the issue is new.
+		const latest = {
+			lastLogId: e.logId,
+			...(e.release ? { lastRelease: e.release } : {}),
+		};
 		const before = await issues.findOneAndUpdate(
 			where,
 			{
@@ -73,29 +100,36 @@ export const recordIssues = async (appName: string, events: GroupedEvent[]) => {
 					culprit: e.grouping.culprit,
 					via: e.grouping.via,
 					status: IssueStatus.UNRESOLVED,
-					firstSeen: now,
 					firstRelease: e.release,
 					regressions: 0,
 					createdAt: now,
 					...(e.level === "fatal" ? {} : { level: e.level }),
+					...(backfill ? latest : {}),
 				},
 				$set: {
-					lastSeen: now,
-					lastLogId: e.logId,
 					updatedAt: now,
-					...(e.release ? { lastRelease: e.release } : {}),
+					...(backfill ? {} : latest),
 					// Once an issue has been fatal, keep calling it fatal.
 					...(e.level === "fatal" ? { level: "fatal" } : {}),
 				},
+				// $min/$max keep first/last seen right whatever order events arrive in.
+				$min: { firstSeen: e.first },
+				$max: { lastSeen: e.last },
 				$inc: { count: e.n },
 			},
 			{ upsert: true, returnDocument: "before" }
 		);
 
+		if (backfill) continue;
+
 		if (!before) {
 			await issues.updateOne(where, { $set: { notifyReason: "new" } });
 			notable++;
-		} else if (before.status === IssueStatus.RESOLVED) {
+		} else if (
+			before.status === IssueStatus.RESOLVED &&
+			// An event from before you resolved it isn't the bug coming back.
+			(!before.resolvedAt || e.last > before.resolvedAt)
+		) {
 			// Filtering on status makes this safe if two requests race: only
 			// one of them flips it back and counts the regression.
 			const reopened = await issues.updateOne(

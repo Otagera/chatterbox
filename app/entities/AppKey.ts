@@ -1,4 +1,4 @@
-import { Entity, Enum, ManyToOne, Property, Unique } from "@mikro-orm/mongodb";
+import { Entity, Enum, Index, ManyToOne, Property, Unique } from "@mikro-orm/mongodb";
 import { BaseEntity } from "./BaseEntity";
 import { User } from "./User";
 
@@ -32,6 +32,18 @@ export class AppKey extends BaseEntity {
 
 	@Property({ nullable: true })
 	config?: string;
+
+	/**
+	 * Write-only key for browser error capture (chbxpk_…). Public: it sits in
+	 * your web pages. Accepted only from allowedOrigins, and it can't read.
+	 */
+	@Property({ nullable: true })
+	@Index()
+	browserKey?: string;
+
+	/** Exact origins (scheme://host[:port]) allowed to use browserKey. */
+	@Property()
+	allowedOrigins: string[] = [];
 
 	constructor(
 		appName: string,

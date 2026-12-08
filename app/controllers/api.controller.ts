@@ -4,7 +4,7 @@ import { ZodError, z } from "zod";
 
 import { services } from "../config/db";
 import { ILog } from "../interfaces";
-import { AppKey, AppKeyStatus, User } from "../entities";
+import { AppKey, AppKeyStatus, IssueStatus, User } from "../entities";
 import { HTTPError } from "../utils/error.util";
 import constantsUtil from "../utils/constants.util";
 import { apiAuthMiddleware } from "../middlewares/auth.middleware";
@@ -118,7 +118,7 @@ type LogInput = z.infer<typeof logSpec>;
  * issue each error belongs to, then updates the issues. Grouping is
  * best-effort: if it fails the logs are still stored.
  */
-const storeLogs = async (appName: string, logs: LogInput[]) => {
+export const storeLogs = async (appName: string, logs: LogInput[]) => {
 	const grouped: { grouping: Grouping; entity: { id?: string }; level: string; release?: string }[] = [];
 
 	for (const log of logs) {
@@ -257,7 +257,8 @@ router.post(
  * service can check its own wiring from a terminal.
  *
  * Query: `since` (ISO date, epoch ms, or a duration such as 15m / 2h / 7d;
- * default 1h), `level`, `key` (exact), `traceId`, `limit` (1-200, default 50),
+ * default 1h), `level`, `key` (exact), `traceId`, `fingerprint` (an issue's
+ * events), `limit` (1-200, default 50),
  * `cursor` (the previous page's `nextCursor`).
  */
 const DURATION_RE = /^(\d+)(m|h|d)$/;
@@ -283,6 +284,7 @@ router.get("/logs", apiAuthMiddleware, async (req: Request, res: Response) => {
 			level: z.string().optional(),
 			key: z.string().optional(),
 			traceId: z.string().optional(),
+			fingerprint: z.string().optional(),
 			limit: z.coerce.number().int().min(1).max(200).default(50),
 			cursor: z.string().optional(),
 		});
@@ -297,6 +299,7 @@ router.get("/logs", apiAuthMiddleware, async (req: Request, res: Response) => {
 		if (query.level) where.level = query.level;
 		if (query.key) where.key = query.key;
 		if (query.traceId) where.traceId = query.traceId;
+		if (query.fingerprint) where.fingerprint = query.fingerprint;
 
 		const page = await services.logs.findByCursor(where, {
 			first: query.limit,
@@ -353,6 +356,49 @@ router.get("/logs", apiAuthMiddleware, async (req: Request, res: Response) => {
 		return res
 			.status(HTTP_STATUS_CODES.SERVER_ERROR)
 			.json({ success: false, message: "Could not read logs." });
+	}
+});
+
+/**
+ * @route GET /issues
+ * @description This app's issues (grouped errors), most recently seen
+ * first. Same auth as /logs. Query: `status` (unresolved | resolved |
+ * ignored | all; default unresolved), `limit` (1-100, default 25).
+ * Each issue's events can be read with GET /logs and its `fingerprint`.
+ */
+router.get("/issues", apiAuthMiddleware, async (req: Request, res: Response) => {
+	try {
+		const query = z
+			.object({
+				status: z.enum(["unresolved", "resolved", "ignored", "all"]).default("unresolved"),
+				limit: z.coerce.number().int().min(1).max(100).default(25),
+			})
+			.parse(req.query);
+		const appName = req.appKey!.appName;
+		const issues = await services.issues.find(
+			query.status === "all" ? { appName } : { appName, status: query.status as IssueStatus },
+			{ orderBy: { lastSeen: "desc" }, limit: query.limit }
+		);
+		return res.status(HTTP_STATUS_CODES.OK).json({
+			success: true,
+			count: issues.length,
+			issues: issues.map((i) => ({
+				id: i.id,
+				title: i.title,
+				culprit: i.culprit,
+				level: i.level,
+				status: i.status,
+				count: i.count,
+				firstSeen: i.firstSeen,
+				lastSeen: i.lastSeen,
+				firstRelease: i.firstRelease,
+				lastRelease: i.lastRelease,
+				regressions: i.regressions,
+				fingerprint: i.fingerprint,
+			})),
+		});
+	} catch (error) {
+		return sendError(res, error, "Could not read issues.");
 	}
 });
 

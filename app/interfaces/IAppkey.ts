@@ -15,5 +15,9 @@ export interface IAppKey extends IBaseEntity {
 
 	status: AppKeyStatus;
 
+	browserKey?: string;
+
+	allowedOrigins?: string[];
+
 	user: IUser;
 }

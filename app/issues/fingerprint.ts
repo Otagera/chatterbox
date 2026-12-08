@@ -75,7 +75,7 @@ const GECKO_FRAME = /^\s*(.*?)@(.+?):(\d+):(\d+)\s*$/;
  */
 export const cleanPath = (raw: string): string => {
 	let p = raw.replace(/^file:\/\//, "").replace(/[?#].*$/, "");
-	p = p.replace(/^[a-z]+:\/\/[^/]+\//i, ""); // drop scheme + host
+	p = p.replace(/^[a-z][a-z0-9+.-]*:\/\/[^/]+\//i, ""); // drop scheme + host
 	const nm = p.lastIndexOf("node_modules/");
 	const roots = ["/src/", "/app/", "/lib/", "/dist/", "/build/"];
 	if (nm !== -1) p = p.slice(nm);
@@ -91,10 +91,17 @@ export const cleanPath = (raw: string): string => {
 	if (p.startsWith("/")) p = p.split("/").slice(-3).join("/");
 	// Bundlers add content hashes to file names; they change on every build.
 	p = p.replace(/[-.][0-9a-f]{6,}(?=\.\w+$)/i, "");
-	return p;
+	// A page's own inline <script> reports the page URL, which for the home
+	// page cleans down to nothing.
+	return p || "/";
 };
 
+// Browser extensions inject scripts into pages and their errors land in your
+// handlers too; they are never your code.
+const EXTENSION_URL = /^(chrome|moz|safari(-web)?|ms-browser)-extension:/;
+
 const isInApp = (file: string) =>
+	!EXTENSION_URL.test(file) &&
 	!file.includes("node_modules") &&
 	!file.startsWith("node:") &&
 	!file.startsWith("internal/") &&
@@ -143,7 +150,17 @@ export const normalizeMessage = (message: string): string =>
 const hash = (parts: string[]) =>
 	crypto.createHash("sha1").update(parts.join("\u0000")).digest("hex");
 
-const frameLabel = (f: StackFrame) => (f.fn ? `${f.fn} (${f.file})` : f.file);
+/**
+ * Minified browser bundles rename functions on every build ("t", "Xe"), so a
+ * frame's function name can't identify a crash site there. One- or two-letter
+ * names, or code squeezed onto line 1, give minification away. (Anonymous
+ * functions don't: they're common in ordinary code.)
+ */
+export const looksMinified = (f: StackFrame) =>
+	/^[\w$]{1,2}$/.test(f.fn) || (f.line === 1 && (f.col ?? 0) > 300);
+
+// A minified name ("Xe") tells you nothing, so show just the file then.
+const frameLabel = (f: StackFrame) => (f.fn && !looksMinified(f) ? `${f.fn} (${f.file})` : f.file);
 
 /** First line of the message, capped, for the issue's headline. */
 const headline = (type: string | undefined, message: string | undefined, fallback: string) => {
@@ -181,6 +198,15 @@ export const groupingFor = (log: GroupableLog): Grouping | null => {
 
 	// 2. Stack trace: type + top in-app frames, without line numbers.
 	if (keyFrames.length) {
+		// Minified code: function names change every build, so use file names
+		// only. Those alone would lump a whole bundle's errors together, so
+		// the normalized message joins the hash. (Real trackers un-minify with
+		// source maps instead; this is the cheap approximation.)
+		if (keyFrames.some(looksMinified)) {
+			const parts = keyFrames.map((f) => f.file);
+			const msg = normalizeMessage(err.message || "");
+			return { fingerprint: hash(["stack-min", type || "", msg, ...parts]), title, culprit, via: "stack" };
+		}
 		const parts = keyFrames.map((f) => `${f.fn}@${f.file}`);
 		return { fingerprint: hash(["stack", type || "", ...parts]), title, culprit, via: "stack" };
 	}
