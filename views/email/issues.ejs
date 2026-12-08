@@ -1,0 +1,31 @@
+<%- include('partials/header.ejs'); %>
+
+<div style="font-family: -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif; color: #132029; padding: 24px; max-width: 560px; margin: 0 auto;">
+
+  <p style="font-size: 12px; letter-spacing: .08em; text-transform: uppercase; color: #b91c1c; font-weight: 700; margin: 0 0 6px;">Issues</p>
+  <h1 style="font-size: 20px; margin: 0 0 6px;">New or returning errors in <%= appName %></h1>
+  <p style="color: #5f6f7c; margin: 0 0 20px;">Each line is one distinct error, however many times it happened.</p>
+
+  <% issues.forEach(function (i) { %>
+  <div style="border: 1px solid #e4eaec; border-radius: 10px; padding: 12px 14px; margin-bottom: 10px;">
+    <p style="margin: 0 0 4px; font-size: 11px; font-weight: 700; letter-spacing: .06em; text-transform: uppercase; color: <%= i.reason === 'regression' ? '#c2740b' : '#b91c1c' %>;">
+      <%= i.reason === 'regression' ? 'Back after being resolved' : 'New' %>
+    </p>
+    <p style="margin: 0 0 4px; font-weight: 700; font-size: 14px; word-break: break-word;"><%= i.title %></p>
+    <p style="margin: 0; color: #5f6f7c; font-size: 13px; font-family: ui-monospace, Menlo, monospace; word-break: break-all;"><%= i.culprit %></p>
+    <p style="margin: 6px 0 0; color: #5f6f7c; font-size: 12px;">
+      <%= i.count %> event<%= i.count === 1 ? '' : 's' %><% if (i.release) { %> · release <%= i.release %><% } %>
+    </p>
+  </div>
+  <% }) %>
+
+  <% if (more > 0) { %>
+  <p style="color: #5f6f7c; font-size: 13px;">…and <%= more %> more.</p>
+  <% } %>
+
+  <% if (issuesUrl) { %>
+  <p style="margin: 20px 0 0;"><a href="<%= issuesUrl %>" style="color: #2563eb;">Open the Issues page</a></p>
+  <% } %>
+</div>
+
+<%- include('partials/footer.ejs'); %>

@@ -16,6 +16,8 @@ jest.mock("../../middlewares/auth.middleware", () => ({
 	},
 }));
 
+jest.mock("../../issues/issue.service", () => ({ recordIssues: jest.fn() }));
+
 jest.mock("../../config/db", () => ({
 	services: {
 		logs: {

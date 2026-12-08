@@ -11,7 +11,16 @@ import {
 	sessionIsVerified,
 } from "../middlewares/auth.middleware";
 
-import { AlertMetric, AlertRule, AppKey, Log, LogRollup } from "../entities";
+import {
+	AlertMetric,
+	AlertRule,
+	AppKey,
+	Issue,
+	IssueStatus,
+	Log,
+	LogRollup,
+} from "../entities";
+import { setIssueStatus } from "../issues/issue.service";
 import { decryptObj, hashLogintoken, maskKey } from "../utils/security.util";
 import { escapeHtml as esc } from "../utils/html.util";
 import logger from "../utils/logger.util";
@@ -951,6 +960,143 @@ router.get(
 	}
 );
 
+/* ============================================================
+   Issues: errors grouped by cause (app/issues/)
+   ============================================================ */
+
+const ISSUE_TABS: { key: IssueStatus; label: string }[] = [
+	{ key: IssueStatus.UNRESOLVED, label: "Unresolved" },
+	{ key: IssueStatus.RESOLVED, label: "Resolved" },
+	{ key: IssueStatus.IGNORED, label: "Ignored" },
+];
+
+router.get("/issues", authMiddleware, async (req: Request, res: Response) => {
+	try {
+		const appName = req.session.appName as string;
+		const status = ISSUE_TABS.some((t) => t.key === req.query.status)
+			? (req.query.status as IssueStatus)
+			: IssueStatus.UNRESOLVED;
+
+		const [issues, countRows] = await Promise.all([
+			services.issues.find({ appName, status }, { orderBy: { lastSeen: "desc" }, limit: 200 }),
+			services.orm.em.aggregate(Issue, [
+				{ $match: { appName } },
+				{ $group: { _id: "$status", n: { $sum: 1 } } },
+			]) as Promise<{ _id: string; n: number }[]>,
+		]);
+		const counts = Object.fromEntries(countRows.map((r) => [r._id, r.n]));
+		const dayAgo = Date.now() - 24 * 60 * 60_000;
+
+		return res.render("issues", {
+			title: `Issues · ${appName}`,
+			appName,
+			status,
+			statuses: ISSUE_TABS.map((t) => ({ ...t, count: counts[t.key] || 0 })),
+			issues: issues.map((i) => ({
+				id: i.id,
+				title: i.title,
+				culprit: i.culprit,
+				level: i.level,
+				count: i.count,
+				regressions: i.regressions,
+				firstRelease: i.firstRelease,
+				isNew: i.firstSeen.getTime() > dayAgo,
+				lastSeenRel: relTime(i.lastSeen),
+				lastSeenIso: i.lastSeen.toISOString(),
+				firstSeenRel: relTime(i.firstSeen),
+				firstSeenIso: i.firstSeen.toISOString(),
+			})),
+		});
+	} catch (error: any) {
+		return res.status(500).send(renderError(error?.message || "Could not load issues."));
+	}
+});
+
+const renderIssueDrawer = (issue: Issue, latest: Log | null, recent: Log[]): string => {
+	const fields: [string, string][] = [
+		["Status", issue.status],
+		["Events", issue.count.toLocaleString()],
+		["First seen", `${relTime(issue.firstSeen)}${issue.firstRelease ? ` · ${issue.firstRelease}` : ""}`],
+		["Last seen", `${relTime(issue.lastSeen)}${issue.lastRelease ? ` · ${issue.lastRelease}` : ""}`],
+	];
+	if (issue.regressions) fields.push(["Came back", `${issue.regressions}×`]);
+	fields.push(["Grouped by", issue.via]);
+	const fieldsHtml = fields
+		.map(([k, v]) => `<span class="fk">${esc(k)}</span><span class="fv">${esc(v)}</span>`)
+		.join("");
+
+	const action = (status: IssueStatus, label: string, cls = "") =>
+		`<button type="button" class="cb-btn cb-btn--sm ${cls}" hx-post="/view/issues/${encodeURIComponent(
+			issue.id
+		)}/status" hx-vals='{"status":"${status}"}'>${label}</button>`;
+	const actions =
+		issue.status === IssueStatus.UNRESOLVED
+			? action(IssueStatus.RESOLVED, "Resolve", "cb-btn--primary") + action(IssueStatus.IGNORED, "Ignore")
+			: action(IssueStatus.UNRESOLVED, "Reopen");
+
+	const err = latest?.error;
+	const stackHtml = latest
+		? err?.stack || err?.message
+			? `<pre class="cb-code">${esc(err.stack || err.message)}</pre>`
+			: `<p class="cb-note" style="margin:0">The latest event has no error object, only the log key <code>${esc(
+					latest.key
+			  )}</code>. Send <code>error: { type, message, stack }</code> to get a stack here.</p>`
+		: `<p class="cb-note" style="margin:0">The latest event has expired (raw logs are kept for 30 days).</p>`;
+
+	const eventsHtml = recent.length
+		? `<ul class="cb-events">${recent
+				.map(
+					(l) => `<li><a href="#" hx-get="/view/get-log-data/${encodeURIComponent(
+						l.id
+					)}" hx-target="#cb-drawer" hx-swap="innerHTML">${esc(relTime(l.time || l.createdAt))}</a><span class="cb-tag">${esc(
+						l.release || "no release"
+					)}</span></li>`
+				)
+				.join("")}</ul>`
+		: `<p class="cb-note" style="margin:0">No events in the last 30 days.</p>`;
+
+	return `<div class="cb-dh"><span class="lvl lvl--${issue.level === "fatal" ? "fatal" : "error"}"><span class="lvl-dot"></span>${esc(
+		issue.level.toUpperCase()
+	)}</span><div class="kk">${esc(issue.title)}</div><div class="tt">${esc(issue.culprit)}</div></div>
+		<div class="cb-dsec"><div class="cb-issue-actions">${actions}</div></div>
+		<div class="cb-dsec"><div class="cb-fields">${fieldsHtml}</div></div>
+		<div class="cb-dsec"><div class="cb-dlbl">Latest stack trace</div>${stackHtml}</div>
+		<div class="cb-dsec"><div class="cb-dlbl">Recent events</div>${eventsHtml}</div>`;
+};
+
+router.get("/view/issues/:id", authMiddleware, async (req: Request, res: Response) => {
+	try {
+		const appName = req.appName as string;
+		const issue = await services.issues.findOne({ id: req.params.id, appName });
+		if (!issue) return res.status(404).send(renderError("Issue not found."));
+
+		const [latest, recent] = await Promise.all([
+			issue.lastLogId ? services.logs.findOne({ id: issue.lastLogId, appName }) : null,
+			services.logs.find(
+				{ appName, fingerprint: issue.fingerprint },
+				{ orderBy: { createdAt: "desc" }, limit: 10 }
+			),
+		]);
+		return res.send(renderIssueDrawer(issue, latest, recent));
+	} catch (error: any) {
+		return res.status(500).send(renderError(error?.message || "Could not load that issue."));
+	}
+});
+
+router.post("/view/issues/:id/status", authMiddleware, async (req: Request, res: Response) => {
+	try {
+		const status = z.nativeEnum(IssueStatus).parse(req.body.status);
+		const issue = await setIssueStatus(req.appName as string, req.params.id, status);
+		if (!issue) return res.status(404).send(renderError("Issue not found."));
+		logger.info({ appName: req.appName, issueId: issue.id, status }, "UI-ISSUE-STATUS-CHANGED");
+		// The issue moves to another tab: reload rather than patch the list.
+		res.setHeader("HX-Refresh", "true");
+		return res.send();
+	} catch (error: any) {
+		return res.status(400).send(renderError(error?.message || "Could not update the issue."));
+	}
+});
+
 /**
  * @route GET /login
  * @description Renders the login page.
@@ -1739,6 +1885,7 @@ router.delete("/view/apps", async (req: Request, res: Response) => {
 			services.logs.nativeDelete({ appName }),
 			services.logRollups.nativeDelete({ appName }),
 			services.alertRules.nativeDelete({ appName }),
+			services.issues.nativeDelete({ appName }),
 		]);
 		if (req.session.appName === appName) delete req.session.appName;
 		logger.warn({ email, appName }, "UI-APP-DELETED");

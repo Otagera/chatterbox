@@ -1,0 +1,65 @@
+extends layout
+
+block content
+  .cb-app
+    //- top bar
+    .cb-topbar
+      .cb-brand(style="font-size:16px")
+        span.cb-logo ◆
+        span Chatterbox
+      a.cb-appsel(href="/login" title="Switch app")= appName
+        span.car ▾
+      .cb-spacer
+      a.cb-btn.cb-btn--ghost(href="/") Logs
+      a.cb-btn.cb-btn--ghost(href="/analytics") Analytics
+      button.cb-btn.cb-btn--danger(hx-post="/view/logout") Logout
+
+    .cb-page-title
+      h1.cb-h1 Issues
+      span.cb-sub errors grouped by cause · #{appName}
+
+    .cb-toolbar
+      .cb-chips
+        each s in statuses
+          a.cb-chip(href=`/issues?status=${s.key}` class=(status === s.key ? "on" : ""))
+            | #{s.label}
+            span.ct= s.count.toLocaleString()
+
+    .cb-board
+      .cb-stream
+        if issues.length
+          .tablewrap
+            table.cb-endpoints.cb-issues
+              thead
+                tr
+                  th Issue
+                  th.num Events
+                  th.num Last seen
+                  th.num First seen
+              tbody
+                each i in issues
+                  tr(role="button" tabindex="0" hx-get=`/view/issues/${i.id}` hx-target="#cb-drawer" hx-swap="innerHTML")
+                    td
+                      .cb-issue-title
+                        span.lvl(class=`lvl--${i.level === "fatal" ? "fatal" : "error"}`)
+                          span.lvl-dot
+                        span= i.title
+                        if i.isNew
+                          span.cb-tag.cb-tag--new new
+                        if i.regressions
+                          span.cb-tag(title="Came back after being resolved") back ×#{i.regressions}
+                      .cb-issue-culprit= i.culprit
+                    td.num= i.count.toLocaleString()
+                    td.num(title=i.lastSeenIso)= i.lastSeenRel
+                    td.num(title=i.firstSeenIso)
+                      = i.firstSeenRel
+                      if i.firstRelease
+                        .cb-issue-rel= i.firstRelease
+        else
+          .cb-drawer-empty
+            if status === "unresolved"
+              | No unresolved issues. Errors sent with level error or fatal are grouped here.
+            else
+              | Nothing here.
+      aside.cb-drawer.cb-card#cb-drawer
+        .cb-drawer-empty Select an issue to see its latest stack trace, recent events, and releases.

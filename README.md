@@ -150,6 +150,17 @@ A code allows five wrong guesses before it's discarded.
 
 -   Send `Authorization: Bearer <apiSecret>` and `appName: <your app>` headers to `POST /api/logs` or `POST /api/logs/bulk`. Use `https://`: a redirected POST loses its body.
 
+### Error Tracking (Issues)
+
+Every `error` or `fatal` log is grouped into an **issue**: one row per distinct bug, however many times it fires. The **Issues** page lists them with event counts, first/last seen, and the release each first appeared in. Resolve, ignore or reopen them there.
+
+-   **Grouping** (`app/issues/fingerprint.ts`): a stack trace groups by error type plus the top three frames from your own code (function and file, not line numbers). With no stack, it uses the message with numbers, ids and quoted values replaced. With neither, it uses the log `key`.
+-   **Send `error: { type, message, stack }`** with error logs to get stack-based grouping and a stack trace on the issue.
+-   **Send `release`** (e.g. a git sha) on every log to see which deploy introduced or brought back a bug.
+-   **Send `fingerprint`** (a string or array, e.g. `["payments", "timeout"]`) to override grouping.
+-   **Emails**: a new issue, or a resolved one that comes back, emails the app's owner. Everything that turns up within a minute (`ISSUE_DIGEST_DELAY_MS`) goes into one email. Ignored issues never email. Set `PUBLIC_URL` to get a link to the Issues page in the email.
+-   Issues outlive the 30-day raw logs, so counts and "first seen" stay accurate.
+
 ### Monitoring Background Jobs (Admin UI)
 -   Navigate to `/worker/admin` to access the Bull Board dashboard and monitor background queues (e.g., email sending).
 
@@ -190,6 +201,7 @@ The API allows for programmatic interaction with Chatterbox.
     -   **Query**: `since` (ISO date, epoch ms, or `15m` / `2h` / `7d`; default `1h`), `level`, `key` (exact), `traceId`, `limit` (1–200, default 50), `cursor` (the previous page's `nextCursor`).
     -   **Example**: `curl -H "Authorization: Bearer $SECRET" -H "appName: tools" "https://chatterbox.otagera.xyz/api/logs?since=15m&level=error"`
     -   **Success Response (`200 OK`)**: `{ "success": true, "count": 1, "logs": [ { "level": "error", "key": "...", "data": { ... }, "error": { "message": "...", "stack": "..." } } ], "nextCursor": null }`
+    -   Each log also carries `release` and, for errors, `fingerprint` (the issue it was grouped into).
     -   Anyone holding the secret can read the logs as well as write them, so keep it server-side.
 
 #### User & Application Management

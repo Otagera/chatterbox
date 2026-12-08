@@ -10,6 +10,8 @@ import constantsUtil from "../utils/constants.util";
 import { apiAuthMiddleware } from "../middlewares/auth.middleware";
 import { decryptObj, encrypt, encryptObj } from "../utils/security.util";
 import { validateSpec } from "../utils/validate.util";
+import { Grouping, groupingFor } from "../issues/fingerprint";
+import { recordIssues } from "../issues/issue.service";
 import {
 	OTPService,
 	createApplication,
@@ -66,6 +68,12 @@ const logSpec = z.object({
 	// Accepts a number of ms, a Date, or a string like "42ms"; normalized to a
 	// number before storage so latency can be aggregated.
 	timeTaken: z.union([z.date(), z.number(), z.string()]).optional(),
+	// Version of the sending app (e.g. a git sha): shows which deploy an
+	// error first appeared in.
+	release: z.string().max(100).optional(),
+	// Optional custom grouping, e.g. ["payments", "timeout"]: errors with the
+	// same value become one issue whatever their stack says.
+	fingerprint: z.union([z.string(), z.array(z.string())]).optional(),
 	key: z.string(),
 	appName: z.string(),
 });
@@ -103,6 +111,53 @@ const normalizeLogForStorage = <T extends Record<string, any>>(log: T): T => {
 	return log;
 };
 
+type LogInput = z.infer<typeof logSpec>;
+
+/**
+ * Stores a batch of logs for one app: encrypts `data`, works out which
+ * issue each error belongs to, then updates the issues. Grouping is
+ * best-effort: if it fails the logs are still stored.
+ */
+const storeLogs = async (appName: string, logs: LogInput[]) => {
+	const grouped: { grouping: Grouping; entity: { id?: string }; level: string; release?: string }[] = [];
+
+	for (const log of logs) {
+		const grouping = groupingFor({
+			level: String(log.level).toLowerCase(),
+			key: log.key,
+			error: log.error,
+			fingerprint: log.fingerprint,
+		});
+		if (log.data) {
+			log.data =
+				typeof log.data === "string" ? encrypt(log.data, appName) : encryptObj(log.data, appName);
+		}
+		// The stored fingerprint is always ours (a hash), never the raw value sent.
+		const entity = services.logs.create({
+			...normalizeLogForStorage(log),
+			fingerprint: grouping?.fingerprint,
+		} as unknown as ILog);
+		if (grouping) {
+			grouped.push({ grouping, entity, level: String(log.level).toLowerCase(), release: log.release });
+		}
+	}
+	await services.em.flush();
+
+	try {
+		await recordIssues(
+			appName,
+			grouped.map((g) => ({
+				grouping: g.grouping,
+				logId: String(g.entity?.id ?? ""),
+				level: g.level,
+				release: g.release,
+			}))
+		);
+	} catch (error) {
+		logger.error({ appName, error }, "ISSUE-GROUPING-FAILED");
+	}
+};
+
 /**
  * @route POST /logs
  * @description Creates a single log entry. Requires authentication.
@@ -113,18 +168,9 @@ router.post("/logs", apiAuthMiddleware, async (req: Request, res: Response) => {
 		const logParam = req.body?.log;
 		type specType = z.infer<typeof logSpec>;
 		const log = validateSpec<specType>(logSpec, logParam);
-		const appKey = req.appKey;
+		const appKey = req.appKey!;
 
-		if (log.data && appKey?.appName) {
-			if (typeof log.data === "string") {
-				log.data = encrypt(log.data, appKey.appName);
-			} else {
-				log.data = encryptObj(log.data, appKey.appName);
-			}
-		}
-
-		services.logs.create(normalizeLogForStorage(log) as ILog);
-		await services.em.flush();
+		await storeLogs(appKey.appName, [log]);
 		logger.info({ appName: appKey?.appName }, "LOG-INGESTION-SUCCESS");
 		return res
 			.status(HTTP_STATUS_CODES.OK)
@@ -167,19 +213,9 @@ router.post(
 			type specType = z.infer<typeof logsSpec>;
 			const logs = validateSpec<specType>(logsSpec, logsParam);
 
-			const appKey = req.appKey;
+			const appKey = req.appKey!;
 
-			logs.forEach((log) => {
-				if (log.data && appKey?.appName) {
-					if (typeof log.data === "string") {
-						log.data = encrypt(log.data, appKey.appName);
-					} else {
-						log.data = encryptObj(log.data, appKey.appName);
-					}
-				}
-				services.logs.create(normalizeLogForStorage(log) as ILog);
-			});
-			await services.em.flush();
+			await storeLogs(appKey.appName, logs);
 
 			// I am commenting this out because it creates a circular logging call.
 			// logger.info(
@@ -291,6 +327,8 @@ router.get("/logs", apiAuthMiddleware, async (req: Request, res: Response) => {
 				response: log.response,
 				timeTaken: log.timeTaken,
 				error: log.error,
+				release: log.release,
+				fingerprint: log.fingerprint,
 			};
 		});
 

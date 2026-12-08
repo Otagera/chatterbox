@@ -40,6 +40,8 @@ const config = {
 	sessionTtlDays: Number(process.env.SESSION_TTL_DAYS) || 30,
 	dbURL: process.env.DB_URL,
 	dbName: process.env.DB_NAME,
+	// Public address of this server, used for links in emails (no trailing slash).
+	publicUrl: (process.env.PUBLIC_URL || "").replace(/\/$/, ""),
 	apiURL: "http://localhost",
 	baseApiURL: "http://localhost",
 	port: process.env.PORT || 3005,

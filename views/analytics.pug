@@ -17,6 +17,7 @@ block content
         each r in ranges
           a(href=`/analytics?range=${r}` class=(range === r ? "on" : ""))= r
       a.cb-btn.cb-btn--ghost(href="/") Logs
+      a.cb-btn.cb-btn--ghost(href="/issues") Issues
       button.cb-btn.cb-btn--ghost(type="button" hx-post="/view/authorize" hx-target="this" hx-swap="outerHTML" hx-confirm="Replace the API secret? Apps using the current one stop logging until you update them.") New key
       button.cb-btn.cb-btn--danger(hx-post="/view/logout") Logout
 

@@ -16,6 +16,7 @@ block content
       button.cb-live#cb-live(type="button" data-range=range)
         span.pulse
         span Live
+      a.cb-btn.cb-btn--ghost(href="/issues") Issues
       a.cb-btn.cb-btn--ghost(href="/analytics") Analytics
       button.cb-btn.cb-btn--ghost(type="button" hx-post="/view/authorize" hx-target="this" hx-swap="outerHTML" hx-confirm="Replace the API secret? Apps using the current one stop logging until you update them.") New key
       button.cb-btn.cb-btn--danger(hx-post="/view/logout") Logout
