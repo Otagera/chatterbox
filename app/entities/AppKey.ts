@@ -19,8 +19,10 @@ export class AppKey extends BaseEntity {
 	@Property()
 	apiSecret: string;
 
-	@Property()
-	expires: number;
+	// Legacy: older keys carry a one-year expiry that was never enforced.
+	// Keys don't expire; revoke or rotate them instead.
+	@Property({ nullable: true })
+	expires?: number;
 
 	@Enum({ items: () => AppKeyStatus, default: AppKeyStatus.ACTIVE })
 	status: AppKeyStatus = AppKeyStatus.ACTIVE;
@@ -35,7 +37,6 @@ export class AppKey extends BaseEntity {
 		appName: string,
 		token: string,
 		apiSecret: string,
-		expires: number,
 		status: AppKeyStatus,
 		user: User,
 		config?: string
@@ -44,7 +45,6 @@ export class AppKey extends BaseEntity {
 		this.appName = appName;
 		this.token = token;
 		this.apiSecret = apiSecret;
-		this.expires = expires;
 		this.status = status;
 		this.user = user;
 		this.config = config;

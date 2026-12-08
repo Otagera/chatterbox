@@ -17,8 +17,8 @@ import { escapeHtml as esc } from "../utils/html.util";
 import logger from "../utils/logger.util";
 import {
 	OTPService,
-	apiAuthorizeService,
 	createApplication,
+	rotateApiSecret,
 	generateSaveAndSendOTP,
 	loginService,
 } from "./services";
@@ -1486,7 +1486,6 @@ const newAppForm = (
         <input class="cb-input" type="text" placeholder="e.g. web-app" name="appName" id="appNameInput" value="${esc(
 					appNameValue
 				)}" required />
-        <input type="number" name="expires" value="31536000" style="display:none" />
         <button class="cb-btn cb-btn--primary cb-btn--block" type="submit" style="margin-top:16px">Create application</button>
       </form>
       <div id="newAppErrorMsg" style="margin-top:12px">${
@@ -1576,7 +1575,6 @@ router.post("/view/apps", async (req: Request, res: Response) => {
 		.object({
 			email: z.string().email(),
 			appName: z.string(),
-			expires: z.coerce.number().int().min(1).default(31536000), // seconds (default: 1 year)
 		})
 		.required();
 	type bodySpecType = z.infer<typeof bodySpec>;
@@ -1850,10 +1848,10 @@ router.post("/view/authorize", authMiddleware, async (req: Request, res: Respons
 				"User session not found or app not selected. Please log in."
 			);
 		}
-		const { apiSecret } = await apiAuthorizeService(
-			{ email, appName },
-			{ rotate: true }
-		);
+		const user = await services.users.findOne({ email });
+		const appKey = user && (await services.appKeys.findOne({ appName, user }));
+		if (!appKey) throw new Error("Application not found.");
+		const apiSecret = await rotateApiSecret(appKey);
 		const apiKeyDisplayHTML = `
       <div id="apiKeyDisplaySection" style="max-width:340px">
         <p class="cb-note" style="margin:0 0 6px">API secret for <strong>${esc(

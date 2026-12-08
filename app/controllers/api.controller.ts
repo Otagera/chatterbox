@@ -1,31 +1,22 @@
-import { Request, Response } from "express";
+import { NextFunction, Request, Response } from "express";
 import Router from "express-promise-router";
 import { ZodError, z } from "zod";
 
 import { services } from "../config/db";
 import { ILog } from "../interfaces";
-import { AppKeyStatus } from "../entities";
+import { AppKey, AppKeyStatus, User } from "../entities";
 import { HTTPError } from "../utils/error.util";
 import constantsUtil from "../utils/constants.util";
-import {
-	apiAuthMiddleware,
-	verifyService,
-} from "../middlewares/auth.middleware";
-import {
-	createSecretKey,
-	decryptObj,
-	encrypt,
-	encryptObj,
-	hashKeys,
-	hashLogintoken,
-} from "../utils/security.util";
+import { apiAuthMiddleware } from "../middlewares/auth.middleware";
+import { decryptObj, encrypt, encryptObj } from "../utils/security.util";
 import { validateSpec } from "../utils/validate.util";
 import {
 	OTPService,
-	apiAuthorizeService,
 	createApplication,
 	generateSaveAndSendOTP,
-	loginService,
+	issueApiSession,
+	rotateApiSecret,
+	userForApiSession,
 } from "./services";
 import logger from "../utils/logger.util";
 
@@ -327,184 +318,154 @@ router.get("/logs", apiAuthMiddleware, async (req: Request, res: Response) => {
 	}
 });
 
-/**
- * @route POST /users/login
- * @description Initiates user login process by sending an OTP.
- * Returns a login token and a list of existing applications for the user.
- */
-router.post("/users/login", async (req: Request, res: Response) => {
-	try {
-		const spec = z.object({
-			email: z.string().email(),
-		});
-		type specType = z.infer<typeof spec>;
-		const body = validateSpec<specType>(spec, req.body);
-		const { email, existingApps, loginToken } = await loginService(body);
+/* ============================================================
+   Account & app management (for scripts and CLIs)
 
-		logger.info({ email }, "API-LOGIN-INITIATED");
-		return res.status(HTTP_STATUS_CODES.CREATED).json({
-			success: true,
-			message: `User: ${email} OTP sent successfully`,
-			loginToken,
-			existingApps,
-		});
-	} catch (error) {
-		logger.error(
-			{ email: req.body.email, error },
-			"API-LOGIN-INITIATION-FAILED"
-		);
-		return res.status(HTTP_STATUS_CODES.SERVER_ERROR).json({
+   1. POST /users/login {email}        → emails a 6-digit code
+   2. POST /users/otp {email, otp}     → { loginToken, expiresAt, apps }
+   3. With "Authorization: Bearer <loginToken>":
+      GET  /users/apps                  → your apps
+      POST /users/apps {appName}        → creates an app, returns apiSecret
+      POST /users/apps/:appName/secret  → new apiSecret (old one stops working)
+   ============================================================ */
+
+const sendError = (res: Response, error: unknown, fallback: string) => {
+	if (error instanceof HTTPError) {
+		return res.status(error.statusCode).json({ success: false, message: error.message });
+	}
+	if (error instanceof ZodError) {
+		return res
+			.status(HTTP_STATUS_CODES.BAD_REQUEST)
+			.json({ success: false, message: error.errors.map((e) => e.message).join(", ") });
+	}
+	// Anything else is internal: log it, don't echo it.
+	logger.error({ error }, "API-REQUEST-FAILED");
+	return res.status(HTTP_STATUS_CODES.SERVER_ERROR).json({ success: false, message: fallback });
+};
+
+/** Requires a sign-in token from POST /users/otp; sets req.apiUser. */
+const apiUserMiddleware = async (req: Request, res: Response, next: NextFunction) => {
+	const [scheme, token] = (req.headers.authorization || "").split(" ");
+	const user = scheme === "Bearer" && token ? await userForApiSession(token) : null;
+	if (!user) {
+		return res.status(HTTP_STATUS_CODES.UNAUTHORIZED).json({
 			success: false,
-			message: `Application has not been authorized successfully`,
+			message: "Sign in first: POST /api/users/login, then /api/users/otp.",
 		});
 	}
-});
-
-/**
- * @function sendLoginOTP
- * @description Finds a user by appName and loginToken, then generates and sends an OTP to the user.
- * @param {string} appName - The name of the application.
- * @param {string} loginToken - The user's login token.
- * @returns {Promise<boolean>} True if OTP was sent successfully.
- * @throws {Error} If login fails (e.g., user or app not found).
- */
-const sendLoginOTP = async (appName: string, loginToken: string) => {
-	const app = await services.appKeys.findOne({
-		appName: appName as string,
-	});
-	const user = await services.users.findOne({
-		id: app?.user.id,
-		loginToken: hashLogintoken(loginToken as string),
-	});
-	if (user) {
-		await generateSaveAndSendOTP(user, appName);
-
-		return true;
-	}
-	throw new Error("Login failed, please try again");
+	req.apiUser = user;
+	return next();
 };
 
 /**
- * @route POST /users/apps
- * @description Creates a new application for a user and returns an API secret.
+ * @route POST /users/login
+ * @description Emails a sign-in code. The reply is the same whether or not
+ * the account exists, so it can't be used to probe for users.
  */
-router.post("/users/apps", async (req: Request, res: Response) => {
+router.post("/users/login", async (req: Request, res: Response) => {
 	try {
-		const spec = z
-			.object({
-				email: z.string().email(),
-				appName: z.string(),
-				expires: z.coerce.number().int().min(1).default(31536000), // seconds (default: 1 year)
-			})
-			.required();
-		type specType = z.infer<typeof spec>;
-		const body = validateSpec<specType>(spec, req.body);
-		const { appName, apiSecret } = await createApplication(body);
-
-		logger.info({ appName, email: req.body.email }, "API-APP-CREATION-SUCCESS");
-		return res.status(HTTP_STATUS_CODES.CREATED).json({
-			success: true,
-			message: `Application: ${appName} has been successfully created & authorized`,
-			apiSecret,
-		});
-	} catch (error) {
-		return res.status(HTTP_STATUS_CODES.SERVER_ERROR).json({
-			success: false,
-			message: `Application has not been authorized successfully`,
-		});
-	}
-});
-
-/**
- * @route GET /users/apps
- * @description Sends an OTP for logging into an existing application.
- * Requires appName and loginToken as query parameters.
- */
-router.get("/users/apps", async (req: Request, res: Response) => {
-	try {
-		const spec = z.object({
-			appName: z.string(),
-			loginToken: z.string(),
-		});
-		type specType = z.infer<typeof spec>;
-		const query = validateSpec<specType>(spec, req.query);
-		const { appName, loginToken } = query;
-
-		if (appName && loginToken) {
-			const otpSent = await sendLoginOTP(
-				appName as string,
-				loginToken as string
-			);
-			if (otpSent) {
-				logger.info({ appName }, "API-OTP-REQUEST-SUCCESS");
-				return res.status(HTTP_STATUS_CODES.CREATED).json({
-					success: true,
-					message: `OTP for Application: ${appName} has been sent`,
-				});
-			}
-			throw new Error("Existing - Something went wrong!!!");
+		const { email } = validateSpec<{ email: string }>(
+			z.object({ email: z.string().email() }),
+			req.body
+		);
+		let user = await services.users.findOne({ email });
+		if (!user) {
+			user = new User(email);
+			services.em.persist(user);
+			await services.em.flush();
 		}
-	} catch (error) {
-		return res.status(HTTP_STATUS_CODES.SERVER_ERROR).json({
-			success: false,
-			message: `Application has not been authorized successfully`,
+		await generateSaveAndSendOTP(user, "Chatterbox");
+
+		logger.info({ email }, "API-LOGIN-INITIATED");
+		return res.status(HTTP_STATUS_CODES.OK).json({
+			success: true,
+			message: `If ${email} can receive mail, a sign-in code is on its way.`,
 		});
+	} catch (error) {
+		logger.error({ email: req.body?.email, error }, "API-LOGIN-INITIATION-FAILED");
+		return sendError(res, error, "Could not start sign-in.");
 	}
 });
 
 /**
  * @route POST /users/otp
- * @description Verifies the OTP provided by the user and returns an API secret upon success.
+ * @description Exchanges the emailed code for a one-hour sign-in token.
  */
 router.post("/users/otp", async (req: Request, res: Response) => {
 	try {
-		const spec = z.object({
-			otp: z.string(),
-			email: z.string().email(),
-			appName: z.string(),
-		});
-		type specType = z.infer<typeof spec>;
-		const body = validateSpec<specType>(spec, req.body);
-		await OTPService(req.body);
-		const { apiSecret } = await apiAuthorizeService(body);
-
-		logger.info(
-			{ email: req.body.email, appName: req.body.appName },
-			"API-OTP-VERIFICATION-SUCCESS"
+		const { email, otp } = validateSpec<{ email: string; otp: string }>(
+			z.object({ email: z.string().email(), otp: z.string() }),
+			req.body
 		);
+		await OTPService({ email, otp });
+		const user = await services.users.findOneOrFail({ email });
+		const { token, expiresAt } = await issueApiSession(user);
+		const apps = await services.appKeys.find({ user });
+
+		logger.info({ email }, "API-OTP-VERIFICATION-SUCCESS");
 		return res.status(HTTP_STATUS_CODES.OK).json({
 			success: true,
-			message: `OTP success...`,
-			apiSecret,
+			loginToken: token,
+			expiresAt,
+			apps: apps.map((a) => a.appName),
 		});
 	} catch (error) {
-		logger.error(
-			{ email: req.body.email, appName: req.body.appName, error },
-			"API-OTP-VERIFICATION-FAILED"
-		);
-		return res.status(HTTP_STATUS_CODES.SERVER_ERROR).json({
+		logger.warn({ email: req.body?.email, reason: (error as Error)?.message }, "API-OTP-VERIFICATION-FAILED");
+		// OTPService only throws user-facing messages (invalid/expired/locked).
+		return res.status(HTTP_STATUS_CODES.UNAUTHORIZED).json({
 			success: false,
-			message: `Application has not been authorized successfully`,
+			message: (error as Error)?.message || "Invalid OTP",
 		});
 	}
 });
 
+/** @route GET /users/apps @description Lists the signed-in user's apps. */
+router.get("/users/apps", apiUserMiddleware, async (req: Request, res: Response) => {
+	const apps = await services.appKeys.find({ user: req.apiUser! }, { orderBy: { createdAt: "asc" } });
+	return res.status(HTTP_STATUS_CODES.OK).json({
+		success: true,
+		apps: apps.map((a) => ({ appName: a.appName, status: a.status, createdAt: a.createdAt })),
+	});
+});
+
+/** @route POST /users/apps @description Creates an app and returns its API secret. */
+router.post("/users/apps", apiUserMiddleware, async (req: Request, res: Response) => {
+	try {
+		const { appName, apiSecret } = await createApplication({
+			email: req.apiUser!.email,
+			appName: req.body?.appName,
+		});
+		logger.info({ appName, email: req.apiUser!.email }, "API-APP-CREATION-SUCCESS");
+		return res.status(HTTP_STATUS_CODES.CREATED).json({
+			success: true,
+			message: `Application: ${appName} has been created`,
+			apiSecret,
+		});
+	} catch (error) {
+		return sendError(res, error, "Could not create the application.");
+	}
+});
+
 /**
- * @route POST /apps/authorize
- * @description Rotates the calling app's API secret and returns the new one.
- * Authenticated with the current secret; the old one stops working at once.
- * (A lost or revoked secret is replaced from the dashboard's "New key".)
+ * @route POST /users/apps/:appName/secret
+ * @description Issues a new API secret for one of your apps (re-enabling it
+ * if it was revoked). The previous secret stops working at once.
  */
 router.post(
-	"/apps/authorize",
-	apiAuthMiddleware,
+	"/users/apps/:appName/secret",
+	apiUserMiddleware,
 	async (req: Request, res: Response) => {
-		const appKey = req.appKey!;
-		const apiSecret = createSecretKey(appKey.appName);
-		appKey.apiSecret = hashKeys(apiSecret);
-		await services.em.flush();
-
-		logger.warn({ appName: appKey.appName }, "API-SECRET-ROTATED");
+		const appKey = await services.appKeys.findOne({
+			appName: req.params.appName,
+			user: req.apiUser!,
+		});
+		if (!appKey) {
+			return res.status(HTTP_STATUS_CODES.NOTFOUND).json({
+				success: false,
+				message: `You have no application named ${req.params.appName}.`,
+			});
+		}
+		const apiSecret = await rotateApiSecret(appKey);
 		return res.status(HTTP_STATUS_CODES.CREATED).json({
 			success: true,
 			message: `Application: ${appKey.appName} has a new API secret`,
@@ -513,52 +474,45 @@ router.post(
 	}
 );
 
+/* ============================================================
+   Calls made with an app's own secret
+   ============================================================ */
+
+/**
+ * @route POST /apps/authorize
+ * @description Rotates the calling app's API secret and returns the new one.
+ * Authenticated with the current secret; the old one stops working at once.
+ */
+router.post(
+	"/apps/authorize",
+	apiAuthMiddleware,
+	async (req: Request, res: Response) => {
+		const apiSecret = await rotateApiSecret(req.appKey as AppKey);
+		return res.status(HTTP_STATUS_CODES.CREATED).json({
+			success: true,
+			message: `Application: ${req.appKey!.appName} has a new API secret`,
+			apiSecret,
+		});
+	}
+);
+
 /**
  * @route POST /apps/verify
- * @description Verifies if a provided API secret is valid for an application.
+ * @description Checks a secret without sending a log: same headers as
+ * ingestion. 200 if it works, 401 (with the reason) if not.
  */
-router.post("/apps/verify", async (req: Request, res: Response) => {
-	try {
-		const spec = z
-			.object({
-				appName: z.string(),
-				token: z.string(),
-				email: z.string().email(),
-			})
-			.required();
-		type specType = z.infer<typeof spec>;
-		const body = validateSpec<specType>(spec, req.body);
-		const isApiSecretValid = await verifyService(body);
-
-		if (isApiSecretValid) {
-			return res.status(HTTP_STATUS_CODES.OK).json({
-				success: true,
-				message: "API secret is valid",
-			});
-		}
-		return res.status(HTTP_STATUS_CODES.UNAUTHORIZED).json({
-			success: false,
-			message: "Invalid API secret",
-		});
-	} catch (error) {
-		if (error instanceof HTTPError) {
-			return res.status(error?.statusCode).json({
-				success: false,
-				message: error?.message,
-			});
-		} else {
-			return res.status(HTTP_STATUS_CODES.BAD_REQUEST).json({
-				success: false,
-				message: "Invalid API secret",
-			});
-		}
-	}
+router.post("/apps/verify", apiAuthMiddleware, async (req: Request, res: Response) => {
+	return res.status(HTTP_STATUS_CODES.OK).json({
+		success: true,
+		message: `API secret is valid for ${req.appKey!.appName}`,
+	});
 });
 
 /**
  * @route POST /apps/revoke
  * @description Revokes the calling app's own API secret (authenticated with
- * that secret). Issue a new one from the dashboard's "New key".
+ * that secret). Issue a new one from the dashboard or
+ * POST /users/apps/:appName/secret.
  */
 router.post(
 	"/apps/revoke",

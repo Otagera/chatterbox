@@ -27,16 +27,24 @@ npm i github:Otagera/chatterbox#sdk-v1.1.0
 On your Chatterbox server, create an app to get an API secret:
 
 ```bash
-# 1. register / identify yourself
+# 1. ask for a sign-in code (it's emailed to you)
 curl -X POST "$CHATTERBOX_API_URL/api/users/login" \
   -H "Content-Type: application/json" \
   -d '{ "email": "you@example.com" }'
 
-# 2. create the app — the response contains `apiSecret`
-curl -X POST "$CHATTERBOX_API_URL/api/users/apps" \
+# 2. swap the code for a one-hour loginToken
+curl -X POST "$CHATTERBOX_API_URL/api/users/otp" \
   -H "Content-Type: application/json" \
-  -d '{ "email": "you@example.com", "appName": "my-service" }'
+  -d '{ "email": "you@example.com", "otp": "123456" }'
+
+# 3. create the app — the response contains `apiSecret`
+curl -X POST "$CHATTERBOX_API_URL/api/users/apps" \
+  -H "Authorization: Bearer $LOGIN_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{ "appName": "my-service" }'
 ```
+
+Or create the app in the dashboard and press **New key**.
 
 ## 3. Send logs
 
@@ -82,7 +90,7 @@ That's the whole thing. A complete runnable version is in
 | --- | --- | --- | --- |
 | `apiUrl` | ✅ | `CHATTERBOX_API_URL` env | Base URL of your server. Throws if missing. |
 | `appName` | ✅ | — | Must match the app you created. |
-| `apiSecret` | ✅ | — | From `POST /api/users/apps`. |
+| `apiSecret` | ✅ | — | From `POST /api/users/apps` or the dashboard's **New key**. |
 | `dataDir` | — | `<cwd>/.chatterbox` | Where the retry queue is persisted. |
 | `logFile` | — | `logQueue.json` | Retry queue file name. |
 | `retryDelayMS` | — | `10000` | How often queued logs are retried. |

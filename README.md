@@ -128,31 +128,27 @@ Chatterbox is a Node.js application designed for robust, secure log management a
 2.  **Application Management:**
     -   After providing your email, you'll be presented with a list of your applications or an option to create a new one.
     -   **Create New App:** If you create a new application, it will be registered under your email.
-    -   **Select Existing App:** When you select an existing application (or after creating a new one), an OTP will be sent to your registered email address.
+    -   **Select Existing App:** The first time you select an app, a code is sent to your email. After that the session (30 days from your last visit) covers all your apps: click the app name in the top bar to switch.
 3.  **OTP Verification (UI):**
     -   Enter the OTP received via email into the provided form.
     -   Successful verification grants you access to the selected application's log dashboard.
 4.  **Viewing Logs & API Key (UI):**
     -   Browse, search, and filter your application's logs.
-    -   You can view the (masked) API Secret for your application via a "View SecKey" or similar button, which may involve re-authentication or uses the current session.
+    -   **New key** issues a fresh API secret for the app (the old one stops working).
 
 ### Programmatic API Secret Retrieval
 
-1.  **Initiate Login:**
-    -   `POST /api/users/login` with your `{ "email": "user@example.com" }`.
-    -   Response will include a `loginToken` and `existingApps`. Store the `loginToken`.
-2.  **Request OTP for an App:**
-    -   `GET /api/users/apps?appName=YourRegisteredAppName&loginToken=your_login_token`
-    -   This will trigger an OTP to be sent to `user@example.com`.
-3.  **Submit OTP to Get API Secret:**
-    -   Once you receive the OTP via email:
-    -   `POST /api/users/otp` with `{ "email": "user@example.com", "otp": "123456", "appName": "YourRegisteredAppName" }`.
-    -   Successful response will include the `apiSecret` for "YourRegisteredAppName". Securely store this `apiSecret`.
+1.  `POST /api/users/login` with `{ "email": "you@example.com" }`. A 6-digit code is emailed to you.
+2.  `POST /api/users/otp` with `{ "email": "you@example.com", "otp": "123456" }`. The response holds a `loginToken` (valid for one hour) and your app names.
+3.  With `Authorization: Bearer <loginToken>`:
+    -   `POST /api/users/apps` with `{ "appName": "my-service" }` creates an app and returns its `apiSecret`.
+    -   `POST /api/users/apps/my-service/secret` issues a new `apiSecret` for an existing app (the old one stops working).
+
+A code allows five wrong guesses before it's discarded.
 
 ### Sending Logs (API)
 
--   Your external application will use the `appName` and the retrieved `apiSecret`.
--   Make `POST` requests to the `/api/logs` endpoint of Chatterbox, including the `apiSecret` for authentication (typically in `x-api-key` header) and `appName` in the log payload.
+-   Send `Authorization: Bearer <apiSecret>` and `appName: <your app>` headers to `POST /api/logs` or `POST /api/logs/bulk`. Use `https://`: a redirected POST loses its body.
 
 ### Monitoring Background Jobs (Admin UI)
 -   Navigate to `/worker/admin` to access the Bull Board dashboard and monitor background queues (e.g., email sending).
@@ -163,18 +159,16 @@ The API allows for programmatic interaction with Chatterbox.
 
 ### Authentication
 
--   **Log Ingestion Endpoints** (e.g., `/api/logs`): Require an API Secret passed in an `x-api-key` header or as `apiSecret` in the request body.
--   **User & Application Management APIs**: Involve a multi-step process:
-    1.  Email submission (`/api/users/login`) to get a `loginToken`.
-    2.  Requesting OTP for a specific app (`/api/users/apps`) using the `loginToken`.
-    3.  OTP submission (`/api/users/otp`) to complete an operation or retrieve an API secret.
+-   **Log endpoints** (`/api/logs`, `/api/logs/bulk`) and the `/api/apps/*` calls: `Authorization: Bearer <apiSecret>` plus an `appName` header.
+-   **Account endpoints** (`/api/users/*`): an emailed code exchanged for a one-hour `loginToken`, sent as `Authorization: Bearer <loginToken>`. See *Programmatic API Secret Retrieval* above.
+-   **Rate limits**: sign-in steps allow 20 requests per 15 minutes per IP; log endpoints allow 3000 per 15 minutes per app.
 
 ### Key API Endpoints
 
 #### Log Ingestion
 
 -   **`POST /api/logs`**: Submit a single log entry.
-    -   **Authentication**: `x-api-key: YOUR_APP_API_SECRET` (header) or `apiSecret` in payload.
+    -   **Authentication**: `Authorization: Bearer YOUR_APP_API_SECRET` and `appName: YourRegisteredAppName` headers.
     -   **Body Example**:
         ```json
         {
@@ -200,55 +194,16 @@ The API allows for programmatic interaction with Chatterbox.
 
 #### User & Application Management
 
--   **`POST /api/users/login`**: Initiate user login process.
-    -   **Body**: `{ "email": "user@example.com" }`
-    -   **Success Response (`201 CREATED`)**:
-        ```json
-        {
-          "success": true,
-          "message": "User: user@example.com OTP sent successfully", // Note: OTP is sent on next step typically
-          "loginToken": "a_temporary_login_token_for_otp_step",
-          "existingApps": [ { "appName": "App1" }, { "appName": "App2" } ]
-        }
-        ```
--   **`GET /api/users/apps`**: Triggers an OTP send for a specific application, required to proceed with operations like getting an API secret.
-    -   **Query Parameters**: `appName=YourRegisteredAppName`, `loginToken=your_login_token`
-    -   **Success Response (`201 CREATED`)**:
-        ```json
-        {
-          "success": true,
-          "message": "OTP for Application: YourRegisteredAppName has been sent"
-        }
-        ```
--   **`POST /api/users/otp`**: Verify OTP to complete login for an app context and retrieve the API secret.
-    -   **Body**: `{ "email": "user@example.com", "otp": "123456", "appName": "YourRegisteredAppName" }`
-    -   **Success Response (`200 OK`)**:
-        ```json
-        {
-          "success": true,
-          "message": "OTP success...",
-          "apiSecret": "the_api_secret_for_the_specified_app"
-        }
-        ```
--   **`POST /api/users/apps`**: Create a new application programmatically. Requires prior user identification (e.g., valid `loginToken` or session if adapted).
-    -   **Body**: `{ "email": "user@example.com", "appName": "NewWebApp", "expiresIn": 31536000 }`
-    -   **Success Response (`201 CREATED`)**:
-        ```json
-        {
-          "success": true,
-          "message": "Application: NewWebApp has been successfully created & authorized",
-          "apiSecret": "newly_generated_api_secret"
-        }
-        ```
--   **`POST /api/apps/authorize`**: Rotates the calling app's API secret. Authenticate with the current secret (same headers as ingestion); the old secret stops working at once. A lost or revoked secret is replaced from the dashboard's **New key** button instead.
-    -   **Success Response (`201 CREATED`)**: `{ "success": true, "message": "...", "apiSecret": "the_new_secret" }`
--   **`POST /api/apps/verify`**: Verify the validity of an API secret.
-    -   **Body**: `{ "appName": "YourRegisteredAppName", "apiSecret": "secret_to_verify" }`
-    -   **Success Response (`200 OK`)**: `{ "success": true, "message": "API secret is valid" }`
--   **`POST /api/apps/revoke`**: Revoke (disable) the calling app's own API secret. Authenticate with that secret (same headers as ingestion). Issue a new one from the dashboard's **New key**.
-    -   **Success Response (`200 OK`)**: `{ "success": true, "message": "Application: YourRegisteredAppName has been revoked" }`
+-   **`POST /api/users/login`**: `{ "email": "you@example.com" }` → emails a sign-in code. The reply is the same whether or not the account exists.
+-   **`POST /api/users/otp`**: `{ "email": "you@example.com", "otp": "123456" }` → `{ "success": true, "loginToken": "chbxst_...", "expiresAt": "...", "apps": ["my-service"] }`.
+-   **`GET /api/users/apps`** *(loginToken)*: `{ "success": true, "apps": [ { "appName": "my-service", "status": "active", "createdAt": "..." } ] }`.
+-   **`POST /api/users/apps`** *(loginToken)*: `{ "appName": "my-service" }` → `201` with `apiSecret`. Names are unique across all users (409 if taken) and may contain letters, numbers, spaces and `_ . -`.
+-   **`POST /api/users/apps/:appName/secret`** *(loginToken)*: issues a new `apiSecret`, re-enabling a revoked app. The old secret stops working at once.
+-   **`POST /api/apps/verify`** *(apiSecret)*: `200` if the secret works, `401` with the reason if not. Sends no log.
+-   **`POST /api/apps/authorize`** *(apiSecret)*: rotates the calling app's secret and returns the new one.
+-   **`POST /api/apps/revoke`** *(apiSecret)*: disables the calling app's secret.
 
-*(Note: API details depend on specific controller implementations and authentication strategies for management endpoints.)*
+API secrets don't expire. Revoke or rotate them instead.
 
 ## Project Structure
 

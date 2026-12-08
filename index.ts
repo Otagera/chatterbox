@@ -18,7 +18,11 @@ import QueueWorkersHandler from "./app/queue/queueWorkers.handler";
 import constants from "./app/config/constants";
 import { queueServices } from "./app/queue/queue.service";
 import logger from "./app/utils/logger.util";
-import limiter from "./app/utils/rateLimiter.util";
+import {
+	appLimiter,
+	defaultLimiter,
+	signInLimiter,
+} from "./app/utils/rateLimiter.util";
 
 dotenv.config();
 const app = express();
@@ -182,16 +186,19 @@ export const init = (async () => {
 	});
 	app.use(express.static(path.join(__dirname, "../views")));
 
-	app.use("/", ViewController);
-	// Rate limiting must run BEFORE the API routes, otherwise the controller
+	// Rate limiting must run BEFORE the routes, otherwise the controller
 	// handles (and responds to) the request and the limiter never executes.
-	app.use("/api", (req, res, next) => {
-		if (config.env === "test") {
-			next();
-		} else {
-			limiter(req, res, next);
-		}
-	});
+	if (config.env !== "test") {
+		// Steps that email a code or check one (dashboard and API).
+		app.post(["/view/login", "/view/otp", "/view/apps", "/api/users/login", "/api/users/otp"], signInLimiter);
+		app.get("/view/apps", signInLimiter);
+		// Sending and reading logs: per app, not per IP.
+		app.use("/api/logs", appLimiter);
+		app.use("/api", (req, res, next) =>
+			req.path.startsWith("/logs") ? next() : defaultLimiter(req, res, next)
+		);
+	}
+	app.use("/", ViewController);
 	app.use("/api", APIController);
 
 	app.use((_req, res) => res.status(404).json({ message: "No route found" }));

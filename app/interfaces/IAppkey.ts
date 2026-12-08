@@ -11,7 +11,7 @@ export interface IAppKey extends IBaseEntity {
 
 	config?: string;
 
-	expires: number;
+	expires?: number;
 
 	status: AppKeyStatus;
 
