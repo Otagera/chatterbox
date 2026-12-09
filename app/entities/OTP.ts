@@ -21,6 +21,10 @@ export class OTP extends BaseEntity {
 	@Property()
 	expiresAt: Date;
 
+	// Wrong guesses against this code; it is discarded at OTP_MAX_ATTEMPTS.
+	@Property({ default: 0 })
+	attempts: number = 0;
+
 	constructor(
 		otp: string,
 		user: User,

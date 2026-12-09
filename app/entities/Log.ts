@@ -36,6 +36,22 @@ export class Log extends BaseEntity {
 	@Property({ nullable: true })
 	response?: Record<string, any> | string;
 
+	// { type, message, stack } from the sender. Accepted by the API all along
+	// but only stored since this field existed.
+	@Property({ nullable: true })
+	// Browser errors un-minified with a source map keep the original stack in
+	// minifiedStack, and the line of your code that threw in sourceLine.
+	error?: { type?: string; message?: string; stack?: string; minifiedStack?: string; sourceLine?: string };
+
+	/** Version of the sending app (e.g. a git sha), for "first seen in". */
+	@Property({ nullable: true })
+	release?: string;
+
+	/** The issue this error event was grouped into (errors only). */
+	@Property({ nullable: true })
+	@Index()
+	fingerprint?: string;
+
 	// Milliseconds. Older rows may hold a string like "42ms".
 	@Property({ nullable: true })
 	timeTaken?: number | string;

@@ -6,17 +6,31 @@ import path from "path";
 import { ZodError, z } from "zod";
 
 import { services } from "../config/db";
-import { authMiddleware } from "../middlewares/auth.middleware";
+import {
+	authMiddleware,
+	sessionIsVerified,
+} from "../middlewares/auth.middleware";
 
-import { AlertMetric, AlertRule, AppKey, Log, LogRollup } from "../entities";
-import { decryptObj, hashLogintoken, maskKey } from "../utils/security.util";
+import {
+	AlertMetric,
+	AlertRule,
+	AppKey,
+	Issue,
+	IssueStatus,
+	Log,
+	LogRollup,
+} from "../entities";
+import { setIssueStatus } from "../issues/issue.service";
+import { listSourceMaps } from "../sourcemaps/store";
+import { createBrowserKey, decryptObj, hashLogintoken, maskKey } from "../utils/security.util";
+import config from "../config/config";
+import { normalizeOrigin } from "./browser.controller";
 import { escapeHtml as esc } from "../utils/html.util";
 import logger from "../utils/logger.util";
 import {
 	OTPService,
-	apiAuthorizeService,
-	authorizeService,
 	createApplication,
+	rotateApiSecret,
 	generateSaveAndSendOTP,
 	loginService,
 } from "./services";
@@ -143,11 +157,17 @@ const sparklineSVG = (values: number[]): string => {
 	const area = `${line} L${w - 1} ${h} L1 ${h} Z`;
 	const [ex, ey] = pts[pts.length - 1];
 	return `<svg class="cb-spark" width="${w}" height="${h}" viewBox="0 0 ${w} ${h}" fill="none" aria-hidden="true">
-		<path d="${area}" fill="color-mix(in oklab, var(--cb-error) 14%, transparent)"/>
-		<path d="${line}" stroke="var(--cb-error)" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round"/>
-		<circle cx="${ex.toFixed(1)}" cy="${ey.toFixed(1)}" r="2.6" fill="var(--cb-error)"/>
+		<path d="${area}" fill="color-mix(in oklab, var(--tone) 14%, transparent)"/>
+		<path d="${line}" stroke="var(--tone)" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round"/>
+		<circle cx="${ex.toFixed(1)}" cy="${ey.toFixed(1)}" r="2.6" fill="var(--tone)"/>
 	</svg>`;
 };
+
+// Error-rate percentage at or above which the tile turns red; anything above
+// zero but below it is amber, and zero stays neutral.
+const ERROR_RATE_ALARM_PCT = 5;
+const errorTone = (rate: number): "ok" | "warn" | "err" =>
+	rate <= 0 ? "ok" : rate < ERROR_RATE_ALARM_PCT ? "warn" : "err";
 
 const getOverview = async (appName: string, since: Date) => {
 	const { counts, total } = await getLevelCounts(appName, since);
@@ -163,7 +183,15 @@ const getOverview = async (appName: string, since: Date) => {
 	} catch {
 		/* sparkline is best-effort */
 	}
-	return { total, counts, errors, warnings: counts.warn || 0, errorRate, sparkData };
+	return {
+		total,
+		counts,
+		errors,
+		warnings: counts.warn || 0,
+		errorRate,
+		errorTone: errorTone(errorRate),
+		sparkData,
+	};
 };
 
 // Ordered segments for the level-distribution bar + legend.
@@ -272,6 +300,15 @@ const renderDrawer = (log: any, decrypted: any): string => {
 				dataStr
 		  )}</pre></div>`
 		: "";
+	const err = log.error;
+	const errHtml =
+		err && (err.message || err.stack)
+			? `<div class="cb-dsec"><div class="cb-dlbl">Error${
+					err.type ? ` · ${esc(err.type)}` : ""
+			  }</div><pre class="cb-code">${esc(
+					err.stack || err.message
+			  )}</pre></div>`
+			: "";
 	const ctxHtml = log.context
 		? `<div class="cb-dsec"><div class="cb-dlbl">Context</div><pre class="cb-code">${esc(
 				JSON.stringify(log.context, null, 2)
@@ -290,7 +327,7 @@ const renderDrawer = (log: any, decrypted: any): string => {
 		String(log.level).toUpperCase()
 	)}</span><div class="kk">${esc(log.key)}</div><div class="tt">${esc(whenStr)}</div></div>
 		<div class="cb-dsec"><div class="cb-dlbl">Overview</div><div class="cb-fields">${fieldsHtml}</div></div>
-		${traceHtml}${reqHtml}${dataHtml}${ctxHtml}`;
+		${traceHtml}${errHtml}${reqHtml}${dataHtml}${ctxHtml}`;
 };
 
 /**
@@ -831,7 +868,7 @@ export const aggregateErrorRate = async (
  */
 router.get("/", authMiddleware, async (req: Request, res: Response) => {
 	try {
-		const { appName, user, email } = req.session;
+		const { appName, email } = req.session;
 		const range = normalizeRange(req.query.range);
 		const since = sinceFor(range);
 
@@ -851,9 +888,7 @@ router.get("/", authMiddleware, async (req: Request, res: Response) => {
 		return res.render("index", {
 			title: `Chatterbox · ${appName}`,
 			appName,
-			user,
 			email,
-			maskKey: maskKey(user as string),
 			range,
 			ranges: Object.keys(RANGES),
 			overview,
@@ -875,7 +910,7 @@ router.get(
 	authMiddleware,
 	async (req: Request, res: Response) => {
 		try {
-			const { appName, user, email } = req.session;
+			const { appName, email } = req.session;
 			// Analytics honours the same range selector as the dashboard instead of
 			// being pinned to 7 days.
 			const range = normalizeRange(req.query.range);
@@ -916,9 +951,7 @@ router.get(
 				range,
 				ranges: Object.keys(RANGES),
 				appName,
-				user: user,
 				email,
-				maskKey: maskKey(user as string),
 			});
 		} catch (error: any) {
 			const message =
@@ -930,6 +963,268 @@ router.get(
 	}
 );
 
+/* ============================================================
+   Issues: errors grouped by cause (app/issues/)
+   ============================================================ */
+
+const ISSUE_TABS: { key: IssueStatus; label: string }[] = [
+	{ key: IssueStatus.UNRESOLVED, label: "Unresolved" },
+	{ key: IssueStatus.RESOLVED, label: "Resolved" },
+	{ key: IssueStatus.IGNORED, label: "Ignored" },
+];
+
+router.get("/issues", authMiddleware, async (req: Request, res: Response) => {
+	try {
+		const appName = req.session.appName as string;
+		const status = ISSUE_TABS.some((t) => t.key === req.query.status)
+			? (req.query.status as IssueStatus)
+			: IssueStatus.UNRESOLVED;
+
+		const [issues, countRows] = await Promise.all([
+			services.issues.find({ appName, status }, { orderBy: { lastSeen: "desc" }, limit: 200 }),
+			services.orm.em.aggregate(Issue, [
+				{ $match: { appName } },
+				{ $group: { _id: "$status", n: { $sum: 1 } } },
+			]) as Promise<{ _id: string; n: number }[]>,
+		]);
+		const counts = Object.fromEntries(countRows.map((r) => [r._id, r.n]));
+		const dayAgo = Date.now() - 24 * 60 * 60_000;
+
+		return res.render("issues", {
+			title: `Issues · ${appName}`,
+			appName,
+			status,
+			statuses: ISSUE_TABS.map((t) => ({ ...t, count: counts[t.key] || 0 })),
+			issues: issues.map((i) => ({
+				id: i.id,
+				title: i.title,
+				culprit: i.culprit,
+				level: i.level,
+				count: i.count,
+				regressions: i.regressions,
+				firstRelease: i.firstRelease,
+				isNew: i.firstSeen.getTime() > dayAgo,
+				lastSeenRel: relTime(i.lastSeen),
+				lastSeenIso: i.lastSeen.toISOString(),
+				firstSeenRel: relTime(i.firstSeen),
+				firstSeenIso: i.firstSeen.toISOString(),
+			})),
+		});
+	} catch (error: any) {
+		return res.status(500).send(renderError(error?.message || "Could not load issues."));
+	}
+});
+
+const renderIssueDrawer = (issue: Issue, latest: Log | null, recent: Log[]): string => {
+	const fields: [string, string][] = [
+		["Status", issue.status],
+		["Events", issue.count.toLocaleString()],
+		["First seen", `${relTime(issue.firstSeen)}${issue.firstRelease ? ` · ${issue.firstRelease}` : ""}`],
+		["Last seen", `${relTime(issue.lastSeen)}${issue.lastRelease ? ` · ${issue.lastRelease}` : ""}`],
+	];
+	if (issue.regressions) fields.push(["Came back", `${issue.regressions}×`]);
+	fields.push(["Grouped by", issue.via]);
+	const fieldsHtml = fields
+		.map(([k, v]) => `<span class="fk">${esc(k)}</span><span class="fv">${esc(v)}</span>`)
+		.join("");
+
+	const action = (status: IssueStatus, label: string, cls = "") =>
+		`<button type="button" class="cb-btn cb-btn--sm ${cls}" hx-post="/view/issues/${encodeURIComponent(
+			issue.id
+		)}/status" hx-vals='{"status":"${status}"}'>${label}</button>`;
+	const actions =
+		issue.status === IssueStatus.UNRESOLVED
+			? action(IssueStatus.RESOLVED, "Resolve", "cb-btn--primary") + action(IssueStatus.IGNORED, "Ignore")
+			: action(IssueStatus.UNRESOLVED, "Reopen");
+
+	const err = latest?.error;
+	const fromBrowser = (latest?.context as { source?: string } | undefined)?.source === "browser";
+	// Browser stacks: say whether a source map un-minified them, or how to get one.
+	const mapNote = !err?.stack || !fromBrowser
+		? ""
+		: err.minifiedStack
+			? `${err.sourceLine ? `<div class="cb-dlbl" style="margin-top:10px">Line that threw</div><pre class="cb-code">${esc(err.sourceLine.trim())}</pre>` : ""}
+			   <details style="margin-top:8px"><summary class="cb-note">Un-minified with source maps. Show the minified stack</summary><pre class="cb-code">${esc(err.minifiedStack)}</pre></details>`
+			: `<p class="cb-note" style="margin:6px 0 0">${
+					latest?.release
+						? `No source map matched release <code>${esc(latest.release)}</code>, so this stack is as the browser sent it.`
+						: "This event has no release, so source maps can't be applied."
+			  } See Browser setup.</p>`;
+	const stackHtml = latest
+		? err?.stack || err?.message
+			? `<pre class="cb-code">${esc(err.stack || err.message)}</pre>${mapNote}`
+			: `<p class="cb-note" style="margin:0">The latest event has no error object, only the log key <code>${esc(
+					latest.key
+			  )}</code>. Send <code>error: { type, message, stack }</code> to get a stack here.</p>`
+		: `<p class="cb-note" style="margin:0">The latest event has expired (raw logs are kept for 30 days).</p>`;
+
+	const eventsHtml = recent.length
+		? `<ul class="cb-events">${recent
+				.map(
+					(l) => `<li><a href="#" hx-get="/view/get-log-data/${encodeURIComponent(
+						l.id
+					)}" hx-target="#cb-drawer" hx-swap="innerHTML">${esc(relTime(l.time || l.createdAt))}</a><span class="cb-tag">${esc(
+						l.release || "no release"
+					)}</span></li>`
+				)
+				.join("")}</ul>`
+		: `<p class="cb-note" style="margin:0">No events in the last 30 days.</p>`;
+
+	return `<div class="cb-dh"><span class="lvl lvl--${issue.level === "fatal" ? "fatal" : "error"}"><span class="lvl-dot"></span>${esc(
+		issue.level.toUpperCase()
+	)}</span><div class="kk">${esc(issue.title)}</div><div class="tt">${esc(issue.culprit)}</div></div>
+		<div class="cb-dsec"><div class="cb-issue-actions">${actions}</div></div>
+		<div class="cb-dsec"><div class="cb-fields">${fieldsHtml}</div></div>
+		<div class="cb-dsec"><div class="cb-dlbl">Latest stack trace</div>${stackHtml}</div>
+		<div class="cb-dsec"><div class="cb-dlbl">Recent events</div>${eventsHtml}</div>`;
+};
+
+router.get("/view/issues/:id", authMiddleware, async (req: Request, res: Response) => {
+	try {
+		const appName = req.appName as string;
+		const issue = await services.issues.findOne({ id: req.params.id, appName });
+		if (!issue) return res.status(404).send(renderError("Issue not found."));
+
+		const [latest, recent] = await Promise.all([
+			issue.lastLogId ? services.logs.findOne({ id: issue.lastLogId, appName }) : null,
+			services.logs.find(
+				{ appName, fingerprint: issue.fingerprint },
+				{ orderBy: { createdAt: "desc" }, limit: 10 }
+			),
+		]);
+		return res.send(renderIssueDrawer(issue, latest, recent));
+	} catch (error: any) {
+		return res.status(500).send(renderError(error?.message || "Could not load that issue."));
+	}
+});
+
+router.post("/view/issues/:id/status", authMiddleware, async (req: Request, res: Response) => {
+	try {
+		const status = z.nativeEnum(IssueStatus).parse(req.body.status);
+		const issue = await setIssueStatus(req.appName as string, req.params.id, status);
+		if (!issue) return res.status(404).send(renderError("Issue not found."));
+		logger.info({ appName: req.appName, issueId: issue.id, status }, "UI-ISSUE-STATUS-CHANGED");
+		// The issue moves to another tab: reload rather than patch the list.
+		res.setHeader("HX-Refresh", "true");
+		return res.send();
+	} catch (error: any) {
+		return res.status(400).send(renderError(error?.message || "Could not update the issue."));
+	}
+});
+
+/* ============================================================
+   Browser error capture setup (see browser.controller.ts)
+   ============================================================ */
+
+/** Where pages should load the script from and send events to. */
+const publicBase = (req: Request) => config.publicUrl || `${req.protocol}://${req.get("host")}`;
+
+type MapRelease = { release: string; files: string[]; uploadedAt: Date };
+const renderBrowserPanel = (appKey: AppKey, base: string, note = "", maps: MapRelease[] = []): string => {
+	const mapsHtml = maps.length
+		? `<div class="cb-dlbl" style="margin-top:10px">Uploaded</div><ul class="cb-events">${maps
+				.slice(0, 5)
+				.map(
+					(m) =>
+						`<li><span><code>${esc(m.release)}</code> · ${m.files.length} file${m.files.length === 1 ? "" : "s"}</span><span class="cb-tag">${esc(relTime(m.uploadedAt))}</span></li>`
+				)
+				.join("")}</ul>`
+		: `<p class="cb-note" style="margin:6px 0 0">No maps uploaded yet.</p>`;
+	const origins = appKey.allowedOrigins || [];
+	const head = `<div class="cb-dh"><div class="kk">Browser errors</div><div class="tt">Catch errors from your web pages with a public, write-only key.</div></div>`;
+	const noteHtml = note ? `<div class="cb-dsec"><p class="cb-ok-note" style="margin:0">${esc(note)}</p></div>` : "";
+
+	if (!appKey.browserKey) {
+		return `${head}${noteHtml}<div class="cb-dsec">
+			<p class="cb-note" style="margin:0 0 10px">Browser keys are safe to put in a web page: they can only send errors, only from the sites you list, and can't read anything back. Your API secret must never go in a page.</p>
+			<button type="button" class="cb-btn cb-btn--primary cb-btn--sm" hx-post="/view/browser/key" hx-target="#cb-drawer" hx-swap="innerHTML">Create browser key</button>
+		</div>`;
+	}
+
+	const snippet = `<script src="${base}/sdk/browser.js"
+  data-key="${appKey.browserKey}"
+  data-release="YOUR_APP_VERSION"></script>`;
+	const originsWarning = origins.length
+		? ""
+		: `<p class="cb-error-box" style="margin:0 0 8px">No sites allowed yet, so every event is refused. Add your site's origin below.</p>`;
+
+	return `${head}${noteHtml}
+	<div class="cb-dsec"><div class="cb-dlbl">1. Allowed sites</div>${originsWarning}
+		<form hx-post="/view/browser/origins" hx-target="#cb-drawer" hx-swap="innerHTML">
+			<textarea name="origins" rows="3" class="cb-input" style="width:100%;font-family:var(--cb-mono, monospace)" placeholder="https://myapp.com&#10;http://localhost:5173">${esc(origins.join("\n"))}</textarea>
+			<p class="cb-note" style="margin:4px 0 8px">One per line: scheme, host and port only, exactly as in the address bar.</p>
+			<button type="submit" class="cb-btn cb-btn--sm cb-btn--primary">Save sites</button>
+		</form>
+	</div>
+	<div class="cb-dsec"><div class="cb-dlbl">2. Add to every page, as early as possible in &lt;head&gt;</div>
+		<pre class="cb-code">${esc(snippet)}</pre>
+		<p class="cb-note" style="margin:6px 0 0">Uncaught errors and unhandled promise rejections are sent automatically. Report caught ones with <code>Chatterbox.captureError(err)</code>. They show up here under Issues.</p>
+	</div>
+	<div class="cb-dsec"><div class="cb-dlbl">3. Optional: upload source maps for readable stacks</div>
+		<p class="cb-note" style="margin:0 0 6px">Build with source maps (Vite: <code>build.sourcemap: "hidden"</code>), then after each build, with your server's API secret:</p>
+		<pre class="cb-code">${esc(`curl -sO ${base}/sdk/upload-sourcemaps.mjs
+CHATTERBOX_APP_NAME="${appKey.appName}" CHATTERBOX_API_SECRET=chbxsk_… \\
+  node upload-sourcemaps.mjs --url ${base} --release YOUR_APP_VERSION --delete dist`)}</pre>
+		<p class="cb-note" style="margin:6px 0 0">Use the same release as <code>data-release</code>. <code>--delete</code> removes the maps from <code>dist</code> once uploaded, so they aren't published with your site. Errors that arrive before their maps stay minified.</p>
+		${mapsHtml}
+	</div>
+	<div class="cb-dsec"><div class="cb-dlbl">Key</div>
+		<div class="cb-keybox"><code>${esc(appKey.browserKey)}</code></div>
+		<p class="cb-note" style="margin:6px 0 8px">Replacing it stops the old key at once, so update your pages first.</p>
+		<button type="button" class="cb-btn cb-btn--sm" hx-post="/view/browser/key" hx-target="#cb-drawer" hx-swap="innerHTML" hx-confirm="Replace the browser key? Pages using the current key stop reporting errors until you update them.">Replace key</button>
+	</div>`;
+};
+
+const currentAppKey = (req: Request) =>
+	services.appKeys.findOneOrFail({ appName: req.appName as string });
+
+/** @route GET /view/browser @description Browser capture setup, in the drawer. */
+router.get("/view/browser", authMiddleware, async (req: Request, res: Response) => {
+	const appKey = await currentAppKey(req);
+	return res.send(renderBrowserPanel(appKey, publicBase(req), "", await listSourceMaps(appKey.appName)));
+});
+
+/** @route POST /view/browser/key @description Creates or replaces the browser key. */
+router.post("/view/browser/key", authMiddleware, async (req: Request, res: Response) => {
+	const appKey = await currentAppKey(req);
+	const replaced = Boolean(appKey.browserKey);
+	appKey.browserKey = createBrowserKey();
+	await services.em.flush();
+	logger.warn({ appName: appKey.appName, replaced }, "UI-BROWSER-KEY-ISSUED");
+	return res.send(
+		renderBrowserPanel(
+			appKey,
+			publicBase(req),
+			replaced ? "New key issued. The old one no longer works." : "",
+			await listSourceMaps(appKey.appName)
+		)
+	);
+});
+
+/** @route POST /view/browser/origins @description Sets the sites allowed to use the browser key. */
+router.post("/view/browser/origins", authMiddleware, async (req: Request, res: Response) => {
+	const appKey = await currentAppKey(req);
+	const lines = String(req.body.origins || "")
+		.split(/[\s,]+/)
+		.map((l) => l.trim())
+		.filter(Boolean);
+	const bad = lines.filter((l) => !normalizeOrigin(l));
+	if (bad.length) {
+		return res.send(
+			renderBrowserPanel(appKey, publicBase(req)).replace(
+				'<div class="cb-dsec"><div class="cb-dlbl">1. Allowed sites</div>',
+				`<div class="cb-dsec"><div class="cb-dlbl">1. Allowed sites</div><p class="cb-error-box" style="margin:0 0 8px">Not a site origin: ${esc(
+					bad.join(", ")
+				)}. Use the form https://example.com.</p>`
+			)
+		);
+	}
+	appKey.allowedOrigins = [...new Set(lines.map((l) => normalizeOrigin(l)!))].slice(0, 20);
+	await services.em.flush();
+	logger.info({ appName: appKey.appName, origins: appKey.allowedOrigins }, "UI-BROWSER-ORIGINS-SET");
+	return res.send(renderBrowserPanel(appKey, publicBase(req), "Sites saved.", await listSourceMaps(appKey.appName)));
+});
+
 /**
  * @route GET /login
  * @description Renders the login page.
@@ -940,6 +1235,17 @@ router.get(
  */
 router.get("/login", async (req: Request, res: Response) => {
 	try {
+		// Already proved this email: show its apps instead of asking again, so
+		// switching apps doesn't cost another OTP email.
+		if (req.session.email && (await sessionIsVerified(req.session))) {
+			const user = await services.users.findOne({ email: req.session.email });
+			if (user) {
+				const apps = await services.appKeys.find({ user });
+				return res.render("login", {
+					panelHtml: appsPanel(apps, "", user.email),
+				});
+			}
+		}
 		return res.render("login");
 	} catch (error: any) {
 		const message =
@@ -1173,7 +1479,12 @@ router.get(
 	async (req: Request, res: Response) => {
 		const id = req.params.id;
 		try {
-			const log = await services.logs.findOneOrFail(id);
+			// Scope by the session's app: an id alone would let one app's session
+			// read another app's request/response/error metadata.
+			const log = await services.logs.findOneOrFail({
+				id,
+				appName: req.appName as string,
+			});
 
 			const possibleEncryptedData = log.data;
 			let decryptedData: any = possibleEncryptedData;
@@ -1290,6 +1601,11 @@ const appsPanel = (
 router.post("/view/login", async (req: Request, res: Response) => {
 	try {
 		const { email, existingApps, loginToken } = await loginService(req.body);
+		if (req.session.verifiedEmail && req.session.verifiedEmail !== email) {
+			delete req.session.verifiedEmail;
+			delete req.session.appName;
+			delete req.session.user;
+		}
 		req.session.email = email;
 
 		logger.info({ email }, "UI-LOGIN-INITIATED");
@@ -1346,6 +1662,25 @@ router.post("/view/logout", async (req: Request, res: Response) => {
 		return res.status(500).send(renderError(message));
 	}
 });
+
+/**
+ * The user an apps-panel action acts for. A session that proved `email` with
+ * an OTP needs nothing else; otherwise the loginToken from POST /view/login
+ * must match. That token is handed to whoever types the email, so it only
+ * gates actions that end in an OTP email to the real owner.
+ */
+const panelUser = async (
+	req: Request,
+	email: string | undefined,
+	loginToken: string | undefined
+) => {
+	if (!email) return null;
+	if (req.session.email === email && (await sessionIsVerified(req.session))) {
+		return services.users.findOne({ email });
+	}
+	if (!loginToken) return null;
+	return services.users.findOne({ email, loginToken: hashLogintoken(loginToken) });
+};
 
 /**
  * Generates an HTML form for OTP verification for a specific app.
@@ -1425,7 +1760,6 @@ const newAppForm = (
         <input class="cb-input" type="text" placeholder="e.g. web-app" name="appName" id="appNameInput" value="${esc(
 					appNameValue
 				)}" required />
-        <input type="number" name="expires" value="31536000" style="display:none" />
         <button class="cb-btn cb-btn--primary cb-btn--block" type="submit" style="margin-top:16px">Create application</button>
       </form>
       <div id="newAppErrorMsg" style="margin-top:12px">${
@@ -1449,12 +1783,21 @@ router.get("/view/apps", async (req: Request, res: Response) => {
 	try {
 		const spec = z.object({
 			appName: z.string().optional(),
-			loginToken: z.string(),
+			// Empty for verified sessions, which don't need one.
+			loginToken: z.string().default(""),
 			newEmail: z.string().email().optional(),
 		});
 		type specType = z.infer<typeof spec>;
 		const query = validateSpec<specType>(spec, req.query);
 		const { appName, newEmail, loginToken } = query;
+		if (appName && req.session.email && (await sessionIsVerified(req.session))) {
+			const user = await services.users.findOne({ email: req.session.email });
+			const app = user && (await services.appKeys.findOne({ appName, user }));
+			if (!app) throw new Error("Application not found.");
+			req.session.appName = appName;
+			res.setHeader("HX-Redirect", "/");
+			return res.send();
+		}
 		if (appName && loginToken) {
 			const userEmailFromSession = req.session.email;
 			const appsHTML = await getViewApps(
@@ -1463,11 +1806,8 @@ router.get("/view/apps", async (req: Request, res: Response) => {
 				userEmailFromSession
 			);
 			return res.send(appsHTML);
-		} else if (newEmail && loginToken) {
-			const user = await services.users.findOne({
-				email: newEmail as string,
-				loginToken: hashLogintoken(loginToken as string),
-			});
+		} else if (newEmail) {
+			const user = await panelUser(req, newEmail, loginToken);
 
 			if (!user)
 				throw new Error(
@@ -1501,11 +1841,7 @@ router.get("/view/apps", async (req: Request, res: Response) => {
  * Sends an error message as HTML if an error occurs.
  */
 router.post("/view/apps", async (req: Request, res: Response) => {
-	const querySpec = z
-		.object({
-			loginToken: z.string(),
-		})
-		.required();
+	const querySpec = z.object({ loginToken: z.string().default("") });
 	type querySpecType = z.infer<typeof querySpec>;
 	const query = validateSpec<querySpecType>(querySpec, req.query);
 
@@ -1513,22 +1849,24 @@ router.post("/view/apps", async (req: Request, res: Response) => {
 		.object({
 			email: z.string().email(),
 			appName: z.string(),
-			expires: z.coerce.number().int().min(1).default(31536000), // seconds (default: 1 year)
 		})
 		.required();
 	type bodySpecType = z.infer<typeof bodySpec>;
 	const body = validateSpec<bodySpecType>(bodySpec, req.body);
 	const { loginToken } = query;
 	try {
-		if (!loginToken) throw new Error("Login token is required.");
+		const user = await panelUser(req, body.email, loginToken);
+		if (!user) throw new Error("Your sign-in has expired. Please log in again.");
 
-		const { appName, email } = await createApplication(body);
+		const { appName } = await createApplication(body);
 
-		const appsHTML = await getViewApps(
-			appName as string,
-			loginToken as string,
-			email || req.body.email
-		);
+		// A verified session opens the new app straight away.
+		if (req.session.email === user.email && (await sessionIsVerified(req.session))) {
+			req.session.appName = appName;
+			res.setHeader("HX-Redirect", "/");
+			return res.send();
+		}
+		const appsHTML = await getViewApps(appName, loginToken, user.email);
 		return res.send(appsHTML);
 	} catch (error: any) {
 		const message =
@@ -1563,7 +1901,7 @@ router.get(
 
 			const confirmationHTML = `
         <div class="cb-confirm">
-          <span class="cb-note">Delete ${esc(appName)}?</span>
+          <span class="cb-note">Delete ${esc(appName)} and all its logs?</span>
           <button
             type="button"
             class="cb-btn cb-btn--sm"
@@ -1639,28 +1977,23 @@ router.get("/view/apps/delete-cancel", async (req: Request, res: Response) => {
  * Sends an error message as HTML if an error occurs (e.g., invalid user, app not found).
  */
 router.delete("/view/apps", async (req: Request, res: Response) => {
-	const querySpec = z
-		.object({
-			appName: z.string(),
-			loginToken: z.string(),
-			email: z.string().email(),
-		})
-		.required();
+	const querySpec = z.object({
+		appName: z.string(),
+		loginToken: z.string().default(""),
+		email: z.string().email(),
+	});
 	type querySpecType = z.infer<typeof querySpec>;
 	const query = validateSpec<querySpecType>(querySpec, req.query);
 	const { appName, loginToken, email } = query;
 	try {
-		if (!appName || !loginToken || !email) {
-			throw new Error("Missing parameters for deleting an application.");
-		}
-
-		let user = await services.users.findOne({
-			email: email as string,
-			loginToken: hashLogintoken(loginToken as string),
-		});
+		// Deleting destroys data, so the loginToken (given to anyone who types
+		// the email) isn't enough: this session must have passed an OTP.
+		const verified =
+			req.session.email === email && (await sessionIsVerified(req.session));
+		const user = verified ? await services.users.findOne({ email }) : null;
 		if (!user) {
 			throw new Error(
-				"Invalid User or unauthorized to delete this application."
+				"Open one of your apps with its email code first, then delete from the app switcher."
 			);
 		}
 
@@ -1674,6 +2007,16 @@ router.delete("/view/apps", async (req: Request, res: Response) => {
 		}
 
 		await services.em.removeAndFlush(appKeyEntry);
+		// Data is keyed by appName alone, so it goes with the app: otherwise
+		// whoever creates an app with this name next would inherit it.
+		await Promise.all([
+			services.logs.nativeDelete({ appName }),
+			services.logRollups.nativeDelete({ appName }),
+			services.alertRules.nativeDelete({ appName }),
+			services.issues.nativeDelete({ appName }),
+		]);
+		if (req.session.appName === appName) delete req.session.appName;
+		logger.warn({ email, appName }, "UI-APP-DELETED");
 
 		const existingApps = await services.appKeys.find({ user });
 		return res.send(
@@ -1689,15 +2032,10 @@ router.delete("/view/apps", async (req: Request, res: Response) => {
 			error instanceof ZodError
 				? error.errors[0].message
 				: error?.message || "Failed to delete application.";
-		const existingApps =
-			req.session.email && loginToken
-				? await services.appKeys.find({
-						user: {
-							email: req.session.email,
-							loginToken: hashLogintoken(loginToken as string),
-						},
-				  })
-				: [];
+		const panelOwner = await panelUser(req, req.session.email, loginToken);
+		const existingApps = panelOwner
+			? await services.appKeys.find({ user: panelOwner })
+			: [];
 		return res
 			.status(400)
 			.send(
@@ -1724,19 +2062,23 @@ router.post("/view/otp", async (req: Request, res: Response) => {
 				"Session expired or email not found. Please login again."
 			);
 		}
+		const appName = z.string().min(1).parse(req.query.appName);
 		await OTPService({ otp: req.body.otp, email: userEmailFromSession });
 
-		const { appName, token } = await authorizeService({
-			email: req.session.email,
-			appName: req.query.appName as string,
-		});
+		const user = await services.users.findOne({ email: userEmailFromSession });
+		const app = user && (await services.appKeys.findOne({ appName, user }));
+		if (!app) throw new Error("Application not found.");
 
-		logger.info(
-			{ email: req.session.email, appName },
-			"UI-OTP-VERIFICATION-SUCCESS"
+		logger.info({ email: userEmailFromSession, appName }, "UI-OTP-VERIFICATION-SUCCESS");
+
+		// New session id on privilege change (prevents session fixation). The
+		// session then proves the email, not one app: switching apps and other
+		// devices' sessions are unaffected by this login.
+		await new Promise<void>((resolve, reject) =>
+			req.session.regenerate((err) => (err ? reject(err) : resolve()))
 		);
-
-		req.session.user = token;
+		req.session.email = userEmailFromSession;
+		req.session.verifiedEmail = userEmailFromSession;
 		req.session.appName = appName;
 
 		res.setHeader("HX-Redirect", "/");
@@ -1763,7 +2105,7 @@ router.post("/view/otp", async (req: Request, res: Response) => {
 });
 
 /**
- * @route GET /view/authorize
+ * @route POST /view/authorize
  * @description Retrieves and displays the masked API secret key for the current session's application.
  * This is typically used to show the user their key after successful authentication.
  * @param {Request} req - Express request object. Expects `req.session` to contain `email` and `appName`.
@@ -1771,7 +2113,9 @@ router.post("/view/otp", async (req: Request, res: Response) => {
  * @returns {void} Sends HTML displaying the masked API secret key and a copy icon.
  * Sends an error message as HTML if an error occurs.
  */
-router.get("/view/authorize", async (req: Request, res: Response) => {
+// POST, not GET: this replaces the live secret, and a GET can be fired by
+// link previews or prefetching.
+router.post("/view/authorize", authMiddleware, async (req: Request, res: Response) => {
 	try {
 		const { email, appName } = req.session;
 		if (!email || !appName) {
@@ -1779,11 +2123,10 @@ router.get("/view/authorize", async (req: Request, res: Response) => {
 				"User session not found or app not selected. Please log in."
 			);
 		}
-		const { apiSecret } = await apiAuthorizeService(
-			{ email, appName },
-			{ rotate: true }
-		);
-		req.session.user = apiSecret;
+		const user = await services.users.findOne({ email });
+		const appKey = user && (await services.appKeys.findOne({ appName, user }));
+		if (!appKey) throw new Error("Application not found.");
+		const apiSecret = await rotateApiSecret(appKey);
 		const apiKeyDisplayHTML = `
       <div id="apiKeyDisplaySection" style="max-width:340px">
         <p class="cb-note" style="margin:0 0 6px">API secret for <strong>${esc(

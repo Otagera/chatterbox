@@ -36,8 +36,12 @@ const config = {
 	// Server-side pepper mixed into token/OTP hashes. Empty by default so that
 	// existing hashes remain valid when unset; set HASH_PEPPER to strengthen.
 	hashPepper: process.env.HASH_PEPPER || "",
+	// Dashboard sign-in lasts this many days after the last visit.
+	sessionTtlDays: Number(process.env.SESSION_TTL_DAYS) || 30,
 	dbURL: process.env.DB_URL,
 	dbName: process.env.DB_NAME,
+	// Public address of this server, used for links in emails (no trailing slash).
+	publicUrl: (process.env.PUBLIC_URL || "").replace(/\/$/, ""),
 	apiURL: "http://localhost",
 	baseApiURL: "http://localhost",
 	port: process.env.PORT || 3005,

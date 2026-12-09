@@ -11,14 +11,18 @@ import { createBullBoard } from "@bull-board/api";
 import { BullMQAdapter } from "@bull-board/api/bullMQAdapter";
 import { ExpressAdapter } from "@bull-board/express";
 
-import { ViewController, APIController } from "./app/controllers";
+import { ViewController, APIController, BrowserController } from "./app/controllers";
 import { initORM, initORMOption } from "./app/config/db";
 import config from "./app/config/config";
 import QueueWorkersHandler from "./app/queue/queueWorkers.handler";
 import constants from "./app/config/constants";
 import { queueServices } from "./app/queue/queue.service";
 import logger from "./app/utils/logger.util";
-import limiter from "./app/utils/rateLimiter.util";
+import {
+	appLimiter,
+	defaultLimiter,
+	signInLimiter,
+} from "./app/utils/rateLimiter.util";
 
 dotenv.config();
 const app = express();
@@ -126,16 +130,23 @@ export const init = (async () => {
 			// fixation and needless session-store writes for anonymous visitors.
 			resave: false,
 			saveUninitialized: false,
+			// Sliding expiry: each visit pushes the cookie out again, so a session
+			// you use ends only after SESSION_TTL_DAYS without a visit.
+			rolling: true,
 			// Only send over HTTPS in prod, Prevents client-side JS from reading the
-			// cookie, SameSite=lax mitigates CSRF on state-changing requests, 24 hours.
+			// cookie, SameSite=lax mitigates CSRF on state-changing requests.
 			cookie: {
 				secure: process.env.NODE_ENV === "production",
 				httpOnly: true,
 				sameSite: "lax",
-				maxAge: 24 * 60 * 60 * 1000,
+				maxAge: config.sessionTtlDays * 24 * 60 * 60 * 1000,
 			},
 			store: MongoStore.create({
 				mongoUrl: `${config.dbURL}/${config.dbName}`,
+				ttl: config.sessionTtlDays * 24 * 60 * 60,
+				// With rolling cookies, only rewrite an unchanged session once a
+				// day instead of on every request.
+				touchAfter: 24 * 60 * 60,
 			}),
 		})
 	);
@@ -175,16 +186,23 @@ export const init = (async () => {
 	});
 	app.use(express.static(path.join(__dirname, "../views")));
 
-	app.use("/", ViewController);
-	// Rate limiting must run BEFORE the API routes, otherwise the controller
+	// Rate limiting must run BEFORE the routes, otherwise the controller
 	// handles (and responds to) the request and the limiter never executes.
-	app.use("/api", (req, res, next) => {
-		if (config.env === "test") {
-			next();
-		} else {
-			limiter(req, res, next);
-		}
-	});
+	if (config.env !== "test") {
+		// Steps that email a code or check one (dashboard and API).
+		app.post(["/view/login", "/view/otp", "/view/apps", "/api/users/login", "/api/users/otp"], signInLimiter);
+		app.get("/view/apps", signInLimiter);
+		// Sending and reading logs: per app, not per IP.
+		app.use(["/api/logs", "/api/sourcemaps"], appLimiter);
+		// Browser events have their own per-visitor and per-key limits.
+		app.use("/api", (req, res, next) =>
+			req.path.startsWith("/logs") || req.path.startsWith("/sourcemaps") || req.path.startsWith("/browser/")
+				? next()
+				: defaultLimiter(req, res, next)
+		);
+	}
+	app.use("/", ViewController);
+	app.use("/api", BrowserController);
 	app.use("/api", APIController);
 
 	app.use((_req, res) => res.status(404).json({ message: "No route found" }));

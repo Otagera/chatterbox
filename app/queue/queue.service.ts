@@ -18,7 +18,8 @@ type WorkerTypes =
 	| "welcomeEmail"
 	| "evaluateAlerts"
 	| "sendAlertEmail"
-	| "rollupLogs";
+	| "rollupLogs"
+	| "sendIssueDigest";
 // The lib that contain adding the job and getting the queue
 export class QueueLib {
 	_queue: Queue;
@@ -28,7 +29,7 @@ export class QueueLib {
 
 	async addJob(
 		queueName: WorkerTypes,
-		data: { meta: {}; worker: WorkerTypes },
+		data: { meta: Record<string, unknown>; worker: WorkerTypes },
 		options?: JobsOptions
 	) {
 		await this._queue.add(queueName, data, options);

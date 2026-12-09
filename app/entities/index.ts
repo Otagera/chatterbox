@@ -5,3 +5,5 @@ export * from "./User";
 export * from "./OTP";
 export * from "./AlertRule";
 export * from "./LogRollup";
+export * from "./Issue";
+export * from "./SourceMapFile";

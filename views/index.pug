@@ -7,7 +7,7 @@ block content
       .cb-brand(style="font-size:16px")
         span.cb-logo ◆
         span Chatterbox
-      a.cb-appsel(href="/")= appName
+      a.cb-appsel(href="/login" title="Switch app")= appName
         span.car ▾
       .cb-spacer
       .cb-seg
@@ -16,8 +16,9 @@ block content
       button.cb-live#cb-live(type="button" data-range=range)
         span.pulse
         span Live
+      a.cb-btn.cb-btn--ghost(href="/issues") Issues
       a.cb-btn.cb-btn--ghost(href="/analytics") Analytics
-      a.cb-btn.cb-btn--ghost(href="/view/authorize" hx-get="/view/authorize" hx-target="this" hx-swap="outerHTML") New key
+      button.cb-btn.cb-btn--ghost(type="button" hx-post="/view/authorize" hx-target="this" hx-swap="outerHTML" hx-confirm="Replace the API secret? Apps using the current one stop logging until you update them.") New key
       button.cb-btn.cb-btn--danger(hx-post="/view/logout") Logout
 
     //- overview
@@ -26,9 +27,15 @@ block content
         .k Events
         .v= overview.total.toLocaleString()
         .sub last #{range}
-      .cb-tile.err
+      //- Colour only when there is something to look at: a 0% rate is healthy
+      //- and must not read as an alarm.
+      .cb-tile(class=`tone-${overview.errorTone}`)
         .k Error rate
         .v #{overview.errorRate.toFixed(1)}%
+        if overview.errors === 0
+          .sub no errors in #{range}
+        else
+          .sub #{overview.errors.toLocaleString()} error#{overview.errors === 1 ? "" : "s"} in #{range}
         != sparkline
       .cb-tile
         .k Warnings

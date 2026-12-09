@@ -2,7 +2,7 @@ import dotenv from "dotenv";
 import { MikroORM, Options } from "@mikro-orm/mongodb";
 import { MongoHighlighter } from "@mikro-orm/mongo-highlighter";
 import { IServices } from "../interfaces";
-import { Log, AppKey, User, OTP, AlertRule, LogRollup } from "../entities";
+import { Log, AppKey, User, OTP, AlertRule, LogRollup, Issue } from "../entities";
 import config from "./config";
 
 dotenv.config();
@@ -36,5 +36,6 @@ export const initORM = async (options?: Options): Promise<IServices> => {
 		OTPs: orm.em.getRepository(OTP),
 		alertRules: orm.em.getRepository(AlertRule),
 		logRollups: orm.em.getRepository(LogRollup),
+		issues: orm.em.getRepository(Issue),
 	});
 };

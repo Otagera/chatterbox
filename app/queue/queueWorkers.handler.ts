@@ -25,12 +25,20 @@ class WorkersHandler {
 		this._worker.on("failed", (job, error) => this.onFailed(job, error));
 	}
 
+	// Never log the job itself: job.data can hold secrets (sendOTPEmail
+	// carries the raw code). Name and id are enough to find it in Bull Board.
 	onCompleted(job: Job) {
-		logger.info([this._queueName, job], `JOB-WORKER-COMPLETED-${job?.id}`);
+		logger.info(
+			{ queue: this._queueName, job: job?.name, id: job?.id },
+			"JOB-WORKER-COMPLETED"
+		);
 	}
 
 	onFailed(job: Job | undefined, error: Error) {
-		logger.error([this._queueName, job, error], `JOB-WORKER-ERROR-${job?.id}`);
+		logger.error(
+			{ queue: this._queueName, job: job?.name, id: job?.id, error },
+			"JOB-WORKER-ERROR"
+		);
 	}
 
 	async process(job: Job) {
@@ -49,10 +57,15 @@ class WorkersHandler {
 				throw new Error("Invalid worker sent");
 			}
 		} catch (error) {
+			// Error objects serialise to {} here, so pull the useful parts out.
+			const err = error as Error;
 			logger.error(
-				[this._queueName, job, error],
-				`JOB-WORKER-PROCESSED-ERROR-${job?.id}`
+				{ queue: this._queueName, job: job?.name, id: job?.id, message: err?.message, stack: err?.stack },
+				"JOB-WORKER-PROCESSED-ERROR"
 			);
+			// Rethrow so BullMQ marks the job failed (visible in Bull Board, and
+			// retried if the job has attempts) instead of "completed".
+			throw error;
 		}
 	}
 }

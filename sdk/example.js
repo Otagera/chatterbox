@@ -7,9 +7,10 @@
  * Prerequisites:
  *   1. A running Chatterbox server (see the project README).
  *   2. An application + API secret. Create one against the server:
- *        POST /api/users/login   { "email": "you@example.com" }
- *        POST /api/users/apps     { "email": "you@example.com", "appName": "my-service" }
- *      The second response contains `apiSecret` — that is your CHATTERBOX_API_SECRET.
+ *        POST /api/users/login   { "email": "you@example.com" }        (emails a code)
+ *        POST /api/users/otp     { "email": "you@example.com", "otp": "123456" }
+ *        POST /api/users/apps    { "appName": "my-service" }  with  Authorization: Bearer <loginToken>
+ *      The last response contains `apiSecret` — that is your CHATTERBOX_API_SECRET.
  *   3. Copy `.env.example` to `.env` in this folder and fill in the CHATTERBOX_* values.
  *
  * Run:  node example.js

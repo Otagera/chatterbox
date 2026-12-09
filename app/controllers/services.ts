@@ -1,6 +1,7 @@
 import z from "zod";
 import { validateSpec } from "../utils/validate.util";
 import {
+	createApiSessionToken,
 	createLoginToken,
 	createSecretKey,
 	createToken,
@@ -13,6 +14,7 @@ import {
 import { services } from "../config/db";
 import { AppKey, AppKeyStatus, OTP, OTPStatus, User } from "../entities";
 import { HTTPError, NotFoundError } from "../utils/error.util";
+import crypto from "crypto";
 import constantsUtil from "../utils/constants.util";
 import logger from "../utils/logger.util";
 
@@ -20,6 +22,10 @@ const { HTTP_STATUS_CODES } = constantsUtil;
 
 // How long a generated OTP remains valid before it must be re-requested.
 const OTP_TTL_MS = 10 * 60 * 1000; // 10 minutes
+// Wrong guesses allowed per code. Six digits with five tries gives an
+// attacker a 1-in-200,000 chance per code sent, and each new code costs an
+// email the owner sees.
+export const OTP_MAX_ATTEMPTS = 5;
 
 export const generateSaveAndSendOTP = async (user: User, appName: string) => {
 	// Invalidate any previously issued OTPs for this user so only the most
@@ -83,14 +89,28 @@ export const OTPService = async (params: Record<string, any>) => {
 		throw new Error("Invalid OTP");
 	}
 
+	// Only one code is live per user (generateSaveAndSendOTP clears the rest),
+	// so look it up by user and compare, counting wrong guesses against it.
 	const existingOTP = await services.OTPs.findOne({
 		user,
-		otp: hashOTPs(otp),
 		status: OTPStatus.ACTIVE,
 	});
 	// Never log the raw OTP — it is a sensitive credential.
 	if (!existingOTP) {
 		logger.warn({ email }, "OTP-VALIDATION-INVALID");
+		throw new Error("Invalid OTP");
+	}
+	const supplied = Buffer.from(hashOTPs(otp));
+	const stored = Buffer.from(existingOTP.otp);
+	if (supplied.length !== stored.length || !crypto.timingSafeEqual(supplied, stored)) {
+		existingOTP.attempts = (existingOTP.attempts || 0) + 1;
+		if (existingOTP.attempts >= OTP_MAX_ATTEMPTS) {
+			await services.em.removeAndFlush(existingOTP);
+			logger.warn({ email }, "OTP-VALIDATION-LOCKED");
+			throw new Error("Too many wrong codes. Request a new one.");
+		}
+		await services.em.flush();
+		logger.warn({ email, attempts: existingOTP.attempts }, "OTP-VALIDATION-INVALID");
 		throw new Error("Invalid OTP");
 	}
 
@@ -118,18 +138,30 @@ export const createApplication = async (params: Record<string, any>) => {
 					/^[A-Za-z0-9 _.-]+$/,
 					"App name may only contain letters, numbers, spaces, and _ . -"
 				),
-			expires: z.coerce.number().int().min(1).default(31536000), // seconds (default: 1 year)
 		})
 		.required();
 	type specType = z.infer<typeof spec>;
-	const { email, appName, expires } = validateSpec<specType>(spec, params);
+	const { email, appName } = validateSpec<specType>(spec, params);
 
 	const user = await services.users.findOne({ email });
 	if (!user) {
 		logger.warn({ email }, "APP-CREATION-USER-NOT-FOUND");
 		throw new NotFoundError({ message: `User: ${email} not found` });
 	}
-	const expiresinMiliSecs = Date.now() + expires * 1000;
+	// App names must be unique across ALL users, not just per user. Logs are
+	// stored and queried by appName alone (and their encryption key is derived
+	// from it), so a second account owning the same name would see the first
+	// one's logs. Compare case-insensitively so "Tools" can't shadow "tools"
+	// in anyone's head either.
+	const taken = await services.appKeys.findOne({
+		appName: new RegExp(`^${appName.replace(/[.]/g, "\\.")}$`, "i"),
+	});
+	if (taken) {
+		throw new HTTPError({
+			statusCode: HTTP_STATUS_CODES.CONFLICT,
+			message: `The name "${appName}" is already taken. Choose another.`,
+		});
+	}
 	const token = createToken(appName);
 	const apiSecret = createSecretKey(appName);
 	const hashedToken = hashKeys(token);
@@ -138,7 +170,6 @@ export const createApplication = async (params: Record<string, any>) => {
 		appName,
 		hashedToken,
 		hashedApiSecret,
-		expiresinMiliSecs,
 		AppKeyStatus.ACTIVE,
 		user
 	);
@@ -151,80 +182,37 @@ export const createApplication = async (params: Record<string, any>) => {
 	return { appName, token, apiSecret, email };
 };
 
-export const authorizeService = async (params: Record<string, any>) => {
-	const spec = z
-		.object({
-			email: z.string().email(),
-			appName: z.string(),
-			expires: z.coerce.number().int().min(1).default(31536000), // seconds (default: 1 year)
-		})
-		.required();
-	type specType = z.infer<typeof spec>;
-	const { email, appName, expires } = validateSpec<specType>(spec, params);
-
-	const token = createToken(appName);
-	const hashedToken = hashKeys(token);
-	const user = await services.users.findOne({ email });
-
-	if (!user) {
-		throw new NotFoundError({ message: `User: ${email} not found` });
-	}
-	const existingAppKey = await services.appKeys.findOne({ appName, user });
-
-	if (existingAppKey) {
-		existingAppKey.token = hashedToken;
-	} else {
-		await createApplication({ email, appName, expires });
-	}
+/**
+ * Issues a fresh API secret for an app the caller has already proved they own
+ * (re-enabling it if revoked). The previous secret stops working at once.
+ */
+export const rotateApiSecret = async (appKey: AppKey) => {
+	const apiSecret = createSecretKey(appKey.appName);
+	appKey.apiSecret = hashKeys(apiSecret);
+	appKey.status = AppKeyStatus.ACTIVE;
 	await services.em.flush();
-
-	return { appName, token, email };
+	logger.warn({ appName: appKey.appName }, "API-SECRET-ROTATED");
+	return apiSecret;
 };
 
-export const apiAuthorizeService = async (
-	params: Record<string, any>,
-	options: { rotate?: boolean } = {}
-) => {
-	const spec = z
-		.object({
-			email: z.string().email(),
-			appName: z.string(),
-			expires: z.coerce.number().int().min(1).default(31536000), // seconds (default: 1 year)
-		})
-		.required();
-	type specType = z.infer<typeof spec>;
-	const { email, appName, expires } = validateSpec<specType>(spec, params);
+// How long an API sign-in token from POST /api/users/otp stays valid.
+export const API_SESSION_TTL_MS = 60 * 60 * 1000; // 1 hour
 
-	const apiSecret = createSecretKey(appName);
-	const hashedApiSecret = hashKeys(apiSecret);
-	const user = await services.users.findOne({ email });
-
-	if (!user) {
-		throw new NotFoundError({ message: `User: ${email} not found.` });
-	}
-	const existingAppKey = await services.appKeys.findOne({ appName, user });
-
-	if (!existingAppKey) {
-		throw new HTTPError({
-			statusCode: HTTP_STATUS_CODES.CONFLICT,
-			message: `Application: ${appName} doesn't exist.`,
-		});
-	}
-	const appKeyIsActive =
-		existingAppKey.status === "active" && existingAppKey.expires > Date.now();
-
-	if (appKeyIsActive && !options.rotate) {
-		throw new HTTPError({
-			statusCode: HTTP_STATUS_CODES.CONFLICT,
-			message: `Application: ${appName} has already been authorized.`,
-		});
-	}
-
-	existingAppKey.apiSecret = hashedApiSecret;
-	existingAppKey.status = AppKeyStatus.ACTIVE;
-	existingAppKey.expires = Date.now() + expires * 1000;
-
+/** Issues an API sign-in token for a user who just passed an OTP. */
+export const issueApiSession = async (user: User) => {
+	const token = createApiSessionToken();
+	user.apiTokenHash = hashLogintoken(token);
+	user.apiTokenExpiresAt = new Date(Date.now() + API_SESSION_TTL_MS);
 	await services.em.flush();
+	return { token, expiresAt: user.apiTokenExpiresAt };
+};
 
-	return { appName, apiSecret, email };
+/** The user behind an API sign-in token, or null if unknown or expired. */
+export const userForApiSession = async (token: string) => {
+	if (!token.startsWith("chbxst_")) return null;
+	const user = await services.users.findOne({ apiTokenHash: hashLogintoken(token) });
+	if (!user?.apiTokenExpiresAt || user.apiTokenExpiresAt.getTime() < Date.now()) {
+		return null;
+	}
+	return user;
 };

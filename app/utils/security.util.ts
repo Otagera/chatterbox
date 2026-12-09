@@ -187,6 +187,17 @@ export const createLoginToken = (email: string) => {
 	return `${apiKey}${checkSum}_ETR`;
 };
 
+// API sign-in token, returned after an OTP. Distinct prefix so it can't be
+// mistaken for an app secret (chbxsk_) or the legacy UI token (chbxtkn_).
+export const createApiSessionToken = () =>
+	`chbxst_${crypto.randomBytes(32).toString("base64url")}`;
+
+// Browser key: goes into public web pages, so it is NOT a secret. It can only
+// send error events, only from the origins listed on the app, and nothing
+// can be read back with it. Stored as-is so the dashboard can show it again.
+export const createBrowserKey = () =>
+	`chbxpk_${crypto.randomBytes(16).toString("base64url")}`;
+
 export const maskKey = (key: string) => {
 	const spliter = key.split("_");
 	return `${spliter[0]}_XXXXXXXXXXXXX_${spliter[spliter.length - 1]}`;

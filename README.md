@@ -128,31 +128,85 @@ Chatterbox is a Node.js application designed for robust, secure log management a
 2.  **Application Management:**
     -   After providing your email, you'll be presented with a list of your applications or an option to create a new one.
     -   **Create New App:** If you create a new application, it will be registered under your email.
-    -   **Select Existing App:** When you select an existing application (or after creating a new one), an OTP will be sent to your registered email address.
+    -   **Select Existing App:** The first time you select an app, a code is sent to your email. After that the session (30 days from your last visit) covers all your apps: click the app name in the top bar to switch.
 3.  **OTP Verification (UI):**
     -   Enter the OTP received via email into the provided form.
     -   Successful verification grants you access to the selected application's log dashboard.
 4.  **Viewing Logs & API Key (UI):**
     -   Browse, search, and filter your application's logs.
-    -   You can view the (masked) API Secret for your application via a "View SecKey" or similar button, which may involve re-authentication or uses the current session.
+    -   **New key** issues a fresh API secret for the app (the old one stops working).
 
 ### Programmatic API Secret Retrieval
 
-1.  **Initiate Login:**
-    -   `POST /api/users/login` with your `{ "email": "user@example.com" }`.
-    -   Response will include a `loginToken` and `existingApps`. Store the `loginToken`.
-2.  **Request OTP for an App:**
-    -   `GET /api/users/apps?appName=YourRegisteredAppName&loginToken=your_login_token`
-    -   This will trigger an OTP to be sent to `user@example.com`.
-3.  **Submit OTP to Get API Secret:**
-    -   Once you receive the OTP via email:
-    -   `POST /api/users/otp` with `{ "email": "user@example.com", "otp": "123456", "appName": "YourRegisteredAppName" }`.
-    -   Successful response will include the `apiSecret` for "YourRegisteredAppName". Securely store this `apiSecret`.
+1.  `POST /api/users/login` with `{ "email": "you@example.com" }`. A 6-digit code is emailed to you.
+2.  `POST /api/users/otp` with `{ "email": "you@example.com", "otp": "123456" }`. The response holds a `loginToken` (valid for one hour) and your app names.
+3.  With `Authorization: Bearer <loginToken>`:
+    -   `POST /api/users/apps` with `{ "appName": "my-service" }` creates an app and returns its `apiSecret`.
+    -   `POST /api/users/apps/my-service/secret` issues a new `apiSecret` for an existing app (the old one stops working).
+
+A code allows five wrong guesses before it's discarded.
 
 ### Sending Logs (API)
 
--   Your external application will use the `appName` and the retrieved `apiSecret`.
--   Make `POST` requests to the `/api/logs` endpoint of Chatterbox, including the `apiSecret` for authentication (typically in `x-api-key` header) and `appName` in the log payload.
+-   Send `Authorization: Bearer <apiSecret>` and `appName: <your app>` headers to `POST /api/logs` or `POST /api/logs/bulk`. Use `https://`: a redirected POST loses its body.
+
+### Error Tracking (Issues)
+
+Every `error` or `fatal` log is grouped into an **issue**: one row per distinct bug, however many times it fires. The **Issues** page lists them with event counts, first/last seen, and the release each first appeared in. Resolve, ignore or reopen them there.
+
+-   **Grouping** (`app/issues/fingerprint.ts`): a stack trace groups by error type plus the top three frames from your own code (function and file, not line numbers). With no stack, it uses the message with numbers, ids and quoted values replaced. With neither, it uses the log `key`.
+-   **Send `error: { type, message, stack }`** with error logs to get stack-based grouping and a stack trace on the issue.
+-   **Send `release`** (e.g. a git sha) on every log to see which deploy introduced or brought back a bug.
+-   **Send `fingerprint`** (a string or array, e.g. `["payments", "timeout"]`) to override grouping.
+-   **Emails**: a new issue, or a resolved one that comes back, emails the app's owner. Everything that turns up within a minute (`ISSUE_DIGEST_DELAY_MS`) goes into one email. Ignored issues never email. Set `PUBLIC_URL` to get a link to the Issues page in the email.
+-   Issues outlive the 30-day raw logs, so counts and "first seen" stay accurate.
+-   **Errors from before issue tracking** existed can be grouped once with `node dist/app/scripts/backfillIssues.js` (add an app name to limit it, or `--dry-run` to count). It sends no emails, leaves resolved issues resolved, and is safe to run again. Raw logs expire after 30 days, so that's as far back as it can go.
+
+### Browser Errors
+
+Your web pages can report their own errors. On the **Issues** page, open **Browser setup**:
+
+1.  **Create a browser key** (`chbxpk_…`). Unlike the API secret it's safe in a web page: it can only send error events, and nothing can be read with it.
+2.  **List the sites allowed to use it** (`https://myapp.com`, `http://localhost:5173`). Other sites' pages are refused, because browsers always send the page's real `Origin`.
+3.  **Add the script** early in `<head>`:
+    ```html
+    <script src="https://chatterbox.otagera.xyz/sdk/browser.js"
+      data-key="chbxpk_..." data-release="1.4.2"></script>
+    ```
+
+Uncaught errors and unhandled promise rejections are then sent automatically, and grouped into issues like server errors. In code:
+
+```js
+Chatterbox.captureError(err, { data: { orderId }, fingerprint: ["checkout"] });
+Chatterbox.captureMessage("Payment form gave up", { level: "warn" });
+Chatterbox.setRelease("1.4.3");
+// Or start it yourself instead of using data-key:
+Chatterbox.init({ key: "chbxpk_...", release: "1.4.2", beforeSend: (event) => event /* or null to drop */ });
+```
+
+-   Each page load sends at most 30 events, and at most 3 copies of the same error, so a crash loop doesn't flood you. The server also limits each visitor (60 per 15 minutes) and each key (5000 per 15 minutes).
+-   The page URL's query string and hash go into encrypted `data`; only the path is stored in plain `context`.
+-   Errors from scripts on other origins arrive as a bare "Script error." and are skipped. Serve your own scripts from your site, or with `crossorigin` and CORS headers, to get details.
+-   Without source maps, minified stacks stay minified. Functions are renamed on every build, so grouping uses file names plus the normalized message instead of function names.
+
+#### Source maps
+
+Upload your build's source maps and browser stack traces show your original files, lines and function names, plus the line that threw. They are applied as each error arrives, before grouping, so issues group by your real code.
+
+1.  Build with source maps but without the `//# sourceMappingURL` comment. In Vite that's `build: { sourcemap: "hidden" }`; in webpack, `devtool: "hidden-source-map"`.
+2.  After each build, upload them for the release your pages send as `data-release`:
+    ```sh
+    curl -sO https://chatterbox.otagera.xyz/sdk/upload-sourcemaps.mjs
+    CHATTERBOX_APP_NAME=my-site CHATTERBOX_API_SECRET=chbxsk_... \
+      node upload-sourcemaps.mjs --url https://chatterbox.otagera.xyz --release "$(git rev-parse --short HEAD)" --delete dist
+    ```
+    Each `x.js.map` is uploaded as the map for `x.js`, named by its path inside `dist`. `--delete` removes the maps from `dist` once they're uploaded, so your original source isn't published with the site.
+
+Things to know:
+-   Maps are matched by release and file. An error from a release with no maps, or from before its maps were uploaded, stays minified, and becomes a different issue from the readable version of the same bug. Upload maps before deploying.
+-   Maps are stored compressed and never served back. The 10 most recently uploaded releases per app are kept.
+-   Function names come from the calling frame: the code at the call site names the function it called. The bottom frame of a stack has no caller, so it shows as `<anonymous>`.
+-   The decoder is in `app/sourcemaps/sourcemap.ts`, written to be read. Indexed maps (with `sections`) aren't supported.
 
 ### Monitoring Background Jobs (Admin UI)
 -   Navigate to `/worker/admin` to access the Bull Board dashboard and monitor background queues (e.g., email sending).
@@ -163,18 +217,17 @@ The API allows for programmatic interaction with Chatterbox.
 
 ### Authentication
 
--   **Log Ingestion Endpoints** (e.g., `/api/logs`): Require an API Secret passed in an `x-api-key` header or as `apiSecret` in the request body.
--   **User & Application Management APIs**: Involve a multi-step process:
-    1.  Email submission (`/api/users/login`) to get a `loginToken`.
-    2.  Requesting OTP for a specific app (`/api/users/apps`) using the `loginToken`.
-    3.  OTP submission (`/api/users/otp`) to complete an operation or retrieve an API secret.
+-   **Log endpoints** (`/api/logs`, `/api/logs/bulk`) and the `/api/apps/*` calls: `Authorization: Bearer <apiSecret>` plus an `appName` header.
+-   **Account endpoints** (`/api/users/*`): an emailed code exchanged for a one-hour `loginToken`, sent as `Authorization: Bearer <loginToken>`. See *Programmatic API Secret Retrieval* above.
+-   **Browser endpoint** (`/api/browser/:browserKey/events`): the public browser key in the URL, plus an `Origin` from the app's allowed sites. Write-only.
+-   **Rate limits**: sign-in steps allow 20 requests per 15 minutes per IP; log endpoints allow 3000 per 15 minutes per app.
 
 ### Key API Endpoints
 
 #### Log Ingestion
 
 -   **`POST /api/logs`**: Submit a single log entry.
-    -   **Authentication**: `x-api-key: YOUR_APP_API_SECRET` (header) or `apiSecret` in payload.
+    -   **Authentication**: `Authorization: Bearer YOUR_APP_API_SECRET` and `appName: YourRegisteredAppName` headers.
     -   **Body Example**:
         ```json
         {
@@ -192,67 +245,32 @@ The API allows for programmatic interaction with Chatterbox.
     -   **Success Response (`200 OK`)**: `{ "success": true, "message": "Logged succesfully" }`
 -   **`POST /api/logs/bulk`**: Submit multiple log entries.
     -   **Body Example**: `{ "logs": [ /* array of log objects */ ] }`
+-   **`GET /api/logs`**: Read your app's logs back, newest first, with `data` decrypted. Same headers as ingestion (`Authorization: Bearer chbxsk_...` and `appName`).
+    -   **Query**: `since` (ISO date, epoch ms, or `15m` / `2h` / `7d`; default `1h`), `level`, `key` (exact), `traceId`, `fingerprint` (one issue's events), `limit` (1–200, default 50), `cursor` (the previous page's `nextCursor`).
+    -   **Example**: `curl -H "Authorization: Bearer $SECRET" -H "appName: tools" "https://chatterbox.otagera.xyz/api/logs?since=15m&level=error"`
+    -   **Success Response (`200 OK`)**: `{ "success": true, "count": 1, "logs": [ { "level": "error", "key": "...", "data": { ... }, "error": { "message": "...", "stack": "..." } } ], "nextCursor": null }`
+    -   Each log also carries `release` and, for errors, `fingerprint` (the issue it was grouped into).
+    -   Anyone holding the secret can read the logs as well as write them, so keep it server-side.
+-   **`GET /api/issues`**: your app's issues, most recently seen first. Same headers as `GET /api/logs`.
+    -   **Query**: `status` (`unresolved` (default), `resolved`, `ignored` or `all`), `limit` (1–100, default 25).
+    -   **Success Response (`200 OK`)**: `{ "success": true, "count": 1, "issues": [ { "id": "...", "title": "TypeError: ...", "culprit": "loadUser (src/users.ts)", "level": "error", "status": "unresolved", "count": 42, "firstSeen": "...", "lastSeen": "...", "firstRelease": "...", "lastRelease": "...", "regressions": 0, "fingerprint": "..." } ] }`
+    -   Pass an issue's `fingerprint` to `GET /api/logs` to read its events.
+-   **`POST /api/sourcemaps?release=…&file=…`**: upload one bundle's source map (API secret). Body: the map, as `application/octet-stream`, up to 60 MB. `file` is the bundle's path as served, e.g. `assets/index-3f9a1c2b.js`. Re-uploading replaces it. `201` on success; `400` with the reason if the map can't be read.
+-   **`GET /api/sourcemaps`**: releases with uploaded maps, newest first.
+-   **`POST /api/browser/:browserKey/events`**: what the browser script sends to. Needs an allowed `Origin`; takes `text/plain` or JSON. Body: `{ "events": [ { "level": "error", "type": "TypeError", "message": "...", "stack": "...", "url": "...", "release": "...", "data": {}, "fingerprint": [] } ] }`, at most 20 events. Answers `204`.
 
 #### User & Application Management
 
--   **`POST /api/users/login`**: Initiate user login process.
-    -   **Body**: `{ "email": "user@example.com" }`
-    -   **Success Response (`201 CREATED`)**:
-        ```json
-        {
-          "success": true,
-          "message": "User: user@example.com OTP sent successfully", // Note: OTP is sent on next step typically
-          "loginToken": "a_temporary_login_token_for_otp_step",
-          "existingApps": [ { "appName": "App1" }, { "appName": "App2" } ]
-        }
-        ```
--   **`GET /api/users/apps`**: Triggers an OTP send for a specific application, required to proceed with operations like getting an API secret.
-    -   **Query Parameters**: `appName=YourRegisteredAppName`, `loginToken=your_login_token`
-    -   **Success Response (`201 CREATED`)**:
-        ```json
-        {
-          "success": true,
-          "message": "OTP for Application: YourRegisteredAppName has been sent"
-        }
-        ```
--   **`POST /api/users/otp`**: Verify OTP to complete login for an app context and retrieve the API secret.
-    -   **Body**: `{ "email": "user@example.com", "otp": "123456", "appName": "YourRegisteredAppName" }`
-    -   **Success Response (`200 OK`)**:
-        ```json
-        {
-          "success": true,
-          "message": "OTP success...",
-          "apiSecret": "the_api_secret_for_the_specified_app"
-        }
-        ```
--   **`POST /api/users/apps`**: Create a new application programmatically. Requires prior user identification (e.g., valid `loginToken` or session if adapted).
-    -   **Body**: `{ "email": "user@example.com", "appName": "NewWebApp", "expiresIn": 31536000 }`
-    -   **Success Response (`201 CREATED`)**:
-        ```json
-        {
-          "success": true,
-          "message": "Application: NewWebApp has been successfully created & authorized",
-          "apiSecret": "newly_generated_api_secret"
-        }
-        ```
--   **`POST /api/apps/authorize`**: Authorizes an application and returns an API secret. This might be used for re-authorization or specific admin flows. Requires appropriate authentication.
-    -   **Body**: `{ "email": "user@example.com", "appName": "YourRegisteredAppName" }`
-    -   **Success Response (`201 CREATED`)**:
-        ```json
-        {
-          "success": true,
-          "message": "Application: YourRegisteredAppName has been successfully authorized",
-          "apiSecret": "api_secret_for_the_app"
-        }
-        ```
--   **`POST /api/apps/verify`**: Verify the validity of an API secret.
-    -   **Body**: `{ "appName": "YourRegisteredAppName", "apiSecret": "secret_to_verify" }`
-    -   **Success Response (`200 OK`)**: `{ "success": true, "message": "API secret is valid" }`
--   **`POST /api/apps/revoke`**: Revoke (disable) an application's API key.
-    -   **Body**: `{ "appName": "YourRegisteredAppName" }` (Requires authentication to prove ownership/authority).
-    -   **Success Response (`200 OK`)**: `{ "success": true, "message": "Application: YourRegisteredAppName has been revoked" }`
+-   **`POST /api/users/login`**: `{ "email": "you@example.com" }` → emails a sign-in code. The reply is the same whether or not the account exists.
+-   **`POST /api/users/otp`**: `{ "email": "you@example.com", "otp": "123456" }` → `{ "success": true, "loginToken": "chbxst_...", "expiresAt": "...", "apps": ["my-service"] }`.
+-   **`GET /api/users/apps`** *(loginToken)*: `{ "success": true, "apps": [ { "appName": "my-service", "status": "active", "createdAt": "..." } ] }`.
+-   **`POST /api/users/apps`** *(loginToken)*: `{ "appName": "my-service" }` → `201` with `apiSecret`. Names are unique across all users (409 if taken) and may contain letters, numbers, spaces and `_ . -`.
+-   **`POST /api/users/apps/:appName/secret`** *(loginToken)*: issues a new `apiSecret`, re-enabling a revoked app. The old secret stops working at once.
+-   **`POST /api/apps/verify`** *(apiSecret)*: `200` if the secret works, `401` with the reason if not. Sends no log.
+-   **`POST /api/apps/authorize`** *(apiSecret)*: rotates the calling app's secret and returns the new one.
+-   **`POST /api/apps/revoke`** *(apiSecret)*: disables the calling app's secret.
 
-*(Note: API details depend on specific controller implementations and authentication strategies for management endpoints.)*
+API secrets don't expire. Revoke or rotate them instead.
 
 ## Project Structure
 
